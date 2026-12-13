@@ -54,6 +54,8 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
   - 右侧最右为电源按钮，其左是时钟，再往左依次为 WiFi、电池/音量、通知铃铛、齿轮（设置）、锁；
   - 运行中的应用会以小图标出现在系统托盘区，点击即可恢复并聚焦。
 - **应用搜索**：单独按一下并松开 `Super`（Win 键）打开开始菜单，顶部的输入框可输入关键字过滤应用，`Enter` 启动第一项，`Esc` 关闭。
+  - 左侧分类不是写死的：它读取系统自己的菜单定义（Kali 的 `/etc/xdg/menus/applications-merged/kali-applications.menu`，即 `01 - 侦察` … `17 - 服务和其他工具` 那套分组），Kali 菜单没覆盖的应用再按 XDG 标准分类（网络 / 图形 / 影音 / 办公 / 实用工具 / 设置 / 系统）归类；
+  - 分类名称取 `*.directory` 文件里的本地化名称；分类较多时鼠标悬停在左栏滚动滚轮翻页。
 - **地球仪**：点击地球面板任意位置 → 打开全球威胁地图。
 - **CPU 面板**：点击右侧 `CPU // LOAD` 面板 → 打开系统自带任务管理器（优先 `xfce4-taskmanager`，其次 `gnome-system-monitor`、`plasma-systemmonitor`、`ksysguard`、`lxtask`）；系统未安装任何任务管理器时回退到内置全屏任务管理器。
 - **WiFi**：点击状态栏网络图标 → 打开 WiFi 列表，选择网络并输入密码连接。

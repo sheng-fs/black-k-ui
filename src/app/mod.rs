@@ -20,7 +20,9 @@ use crate::modules::network::draw_network;
 use crate::modules::system::{draw_cpu, draw_memory, draw_sysinfo, draw_tasks};
 use crate::modules::terminal::Terminal;
 use crate::modules::threatmap::{MapHits, draw_threat_map};
-use crate::services::apps::{AppEntry, discover, ensure_session_bus, load_icon};
+use crate::services::apps::{
+    AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, load_icon,
+};
 use crate::services::auth;
 use crate::services::input::{Input, InputEvent};
 use crate::services::location::Location;
@@ -40,7 +42,6 @@ use theme::THEME;
 const KALI_LOGO_W: usize = 40;
 const KALI_LOGO_H: usize = 40;
 const KALI_LOGO: &[u8] = include_bytes!("../assets/kali_logo.rgba");
-const START_CATEGORIES: [&str; 7] = ["全部", "网络", "开发", "影音", "办公", "系统", "其他"];
 const SETTINGS_TABS: [&str; 4] = ["性能", "界面", "会话", "外观"];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -386,6 +387,12 @@ pub struct Hud {
     start_query: String,
     start_category: usize,
     start_category_hits: Vec<(usize, Rect)>,
+    /// Category sidebar built from the desktop environment's menu.
+    app_groups: Vec<AppGroup>,
+    start_category_scroll: usize,
+    /// Visible category rows and the sidebar bounds, for wheel scrolling.
+    start_cat_rows: usize,
+    start_cat_rect: Rect,
     start_item_hits: Vec<(usize, Rect)>,
     start_scroll: usize,
     start_rows: usize,
@@ -493,7 +500,8 @@ impl Hud {
         // XDG_RUNTIME_DIR / WAYLAND_DISPLAY.
         let wayland = Wayland::start();
         ensure_session_bus();
-        let apps = discover();
+        let mut apps = discover();
+        let app_groups = discover_groups(&mut apps, i18n::lang() == i18n::Lang::Zh);
         let app_icons = vec![None; apps.len()];
         let settings = Settings::load();
         theme::set_accent(theme::accent_rgb(&settings.accent));
@@ -554,6 +562,10 @@ impl Hud {
             start_query: String::new(),
             start_category: 0,
             start_category_hits: Vec::new(),
+            app_groups,
+            start_category_scroll: 0,
+            start_cat_rows: 8,
+            start_cat_rect: Rect::NOTHING,
             start_item_hits: Vec::new(),
             start_scroll: 0,
             start_rows: 8,
@@ -1109,6 +1121,13 @@ impl Hud {
                     }
                     if let Some(cursor) = self.cursor {
                         if self.start_open && self.start_rect.contains(cursor) {
+                            if self.start_cat_rect.contains(cursor) {
+                                let total = self.app_groups.len() + 1;
+                                let max = total.saturating_sub(self.start_cat_rows);
+                                let next = self.start_category_scroll as i64 - delta as i64;
+                                self.start_category_scroll = next.clamp(0, max as i64) as usize;
+                                continue;
+                            }
                             let total = self.filtered_apps().len();
                             let max = total.saturating_sub(self.start_rows);
                             let next = self.start_scroll as i64 - delta as i64 * 2;
@@ -1859,6 +1878,8 @@ impl Hud {
                         2 => {
                             self.start_open = true;
                             self.start_query.clear();
+                            self.start_scroll = 0;
+                            self.start_category_scroll = 0;
                             self.tray_open = false;
                         }
                         3 => {
@@ -2012,6 +2033,7 @@ impl Hud {
                 self.start_open = true;
                 self.start_query.clear();
                 self.start_scroll = 0;
+                self.start_category_scroll = 0;
                 self.tray_open = false;
                 self.power_open = false;
                 self.wifi_open = false;
@@ -2204,15 +2226,19 @@ impl Hud {
     /// Apps matching the start menu's category and search query.
     fn filtered_apps(&self) -> Vec<usize> {
         let query = self.start_query.to_lowercase();
-        self.apps
-            .iter()
-            .enumerate()
-            .filter(|(_, app)| {
-                (self.start_category == 0 || app.category == START_CATEGORIES[self.start_category])
-                    && (query.is_empty() || app.name.to_lowercase().contains(&query))
-            })
-            .map(|(index, _)| index)
-            .collect()
+        let matches = |index: &usize| {
+            self.apps
+                .get(*index)
+                .is_some_and(|app| query.is_empty() || app.name.to_lowercase().contains(&query))
+        };
+        match self
+            .start_category
+            .checked_sub(1)
+            .and_then(|index| self.app_groups.get(index))
+        {
+            Some(group) => group.members.iter().copied().filter(matches).collect(),
+            None => (0..self.apps.len()).filter(matches).collect(),
+        }
     }
 
     /// Bottom-left application dock: draggable shortcuts to apps, trash and home.
@@ -2610,14 +2636,22 @@ impl Hud {
         );
 
         let category_row = 23.0;
-        for (index, label) in START_CATEGORIES.iter().enumerate() {
-            let cell = Rect::from_min_size(
-                pos2(body.min.x, body.min.y + index as f32 * category_row),
-                vec2(cat_width, category_row),
-            );
-            if cell.max.y > body.max.y {
+        let visible_rows = ((body.height() / category_row).floor() as usize).max(1);
+        self.start_cat_rows = visible_rows;
+        self.start_cat_rect = Rect::from_min_size(body.min, vec2(cat_width, body.height()));
+        let total = self.app_groups.len() + 1;
+        self.start_category = self.start_category.min(total - 1);
+        let max_category_scroll = total.saturating_sub(visible_rows);
+        self.start_category_scroll = self.start_category_scroll.min(max_category_scroll);
+        for row in 0..visible_rows {
+            let index = self.start_category_scroll + row;
+            if index >= total {
                 break;
             }
+            let cell = Rect::from_min_size(
+                pos2(body.min.x, body.min.y + row as f32 * category_row),
+                vec2(cat_width, category_row),
+            );
             let selected = self.start_category == index;
             let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
             if selected {
@@ -2633,14 +2667,32 @@ impl Hud {
             } else if hovered {
                 painter.rect_filled(cell.shrink(1.0), 3.0, THEME.panel);
             }
+            let label = if index == 0 {
+                tr("全部", "ALL").to_string()
+            } else {
+                self.app_groups[index - 1].label.clone()
+            };
             painter.text(
                 pos2(cell.min.x + 10.0, cell.center().y),
                 Align2::LEFT_CENTER,
-                category_name(label),
-                FontId::monospace(9.5),
+                clamp_text(&label, 18),
+                FontId::monospace(8.5),
                 if selected { THEME.accent } else { THEME.text },
             );
             self.start_category_hits.push((index, cell));
+        }
+        if max_category_scroll > 0 {
+            painter.text(
+                pos2(body.min.x + cat_width, body.max.y - 8.0),
+                Align2::RIGHT_BOTTOM,
+                format!(
+                    "{}/{}",
+                    self.start_category_scroll + 1,
+                    max_category_scroll + 1
+                ),
+                FontId::monospace(7.0),
+                THEME.muted,
+            );
         }
 
         let filtered = self.filtered_apps();
@@ -2709,7 +2761,7 @@ impl Hud {
             painter.text(
                 pos2(cell.max.x - 6.0, cell.center().y),
                 Align2::RIGHT_CENTER,
-                category_name(app.category),
+                clamp_text(&app.category, 14),
                 FontId::monospace(7.0),
                 THEME.muted,
             );
@@ -6999,19 +7051,6 @@ fn launch_system_monitor() -> bool {
         }
     }
     false
-}
-
-/// Localised label for an internal application category.
-fn category_name(category: &str) -> &'static str {
-    match category {
-        "全部" => tr("全部", "ALL"),
-        "网络" => tr("网络", "NETWORK"),
-        "开发" => tr("开发", "DEV"),
-        "影音" => tr("影音", "MEDIA"),
-        "办公" => tr("办公", "OFFICE"),
-        "系统" => tr("系统", "SYSTEM"),
-        _ => tr("其他", "OTHER"),
-    }
 }
 
 /// Localised label for one settings sidebar tab.

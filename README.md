@@ -61,7 +61,7 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | HUD desktop | System info, files, memory, app launcher, terminal, globe, CPU / process / traffic panels, on-screen keyboard |
 | Dock | Bottom-left shortcut bar: browser, trash and home by default; drag icons to reorder, drag app icons from the start menu or the status bar to add them |
 | Status bars | Top / bottom / left / right, any combination; pinned apps, task buttons, system tray icons, notification bell, clock, power |
-| App search | Tap `Super` (`Win`) to open the start menu; type to filter apps, `Enter` launches the first result |
+| App search | Tap `Super` (`Win`) to open the start menu; type to filter apps, `Enter` launches the first result. Categories come from the system menu (Kali's 01–17 groups, then XDG categories) |
 | Task manager | Click the `CPU // LOAD` panel — launches the system task manager (`xfce4-taskmanager`, `gnome-system-monitor`, …) with a built-in fallback |
 | Wi-Fi | Click the network glyph: scan, pick an SSID, enter the passphrase (`nmcli`), results mirrored into the notification centre |
 | Power menu | Suspend / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |

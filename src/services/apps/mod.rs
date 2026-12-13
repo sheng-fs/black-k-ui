@@ -12,33 +12,34 @@ use std::sync::OnceLock;
 
 pub struct AppEntry {
     pub name: String,
-    pub category: &'static str,
+    /// Menu group label taken from the desktop environment's own menu.
+    pub category: String,
+    /// Raw `Categories=` tokens of the desktop file.
+    pub categories: Vec<String>,
     command: Vec<String>,
     pub icon: Option<PathBuf>,
 }
 
-fn category_label(categories: &str) -> &'static str {
-    let categories = categories.to_ascii_lowercase();
-    if categories.contains("network") || categories.contains("webbrowser") {
-        "网络"
-    } else if categories.contains("development") {
-        "开发"
-    } else if categories.contains("graphics")
-        || categories.contains("audio")
-        || categories.contains("video")
-    {
-        "影音"
-    } else if categories.contains("office") {
-        "办公"
-    } else if categories.contains("system")
-        || categories.contains("settings")
-        || categories.contains("utility")
-    {
-        "系统"
-    } else {
-        "其他"
-    }
+/// One category shown in the start menu sidebar.
+pub struct AppGroup {
+    pub label: String,
+    pub members: Vec<usize>,
 }
+
+/// XDG main categories used for applications the system menu does not group.
+const STANDARD_GROUPS: [(&str, &str, &str); 11] = [
+    ("Network", "网络", "Network"),
+    ("Development", "开发", "Development"),
+    ("Graphics", "图形", "Graphics"),
+    ("AudioVideo", "影音", "Audio & Video"),
+    ("Office", "办公", "Office"),
+    ("Utility", "实用工具", "Utilities"),
+    ("Settings", "设置", "Settings"),
+    ("System", "系统", "System"),
+    ("Education", "教育", "Education"),
+    ("Game", "游戏", "Games"),
+    ("Science", "科研", "Science"),
+];
 
 #[repr(C)]
 struct CapHeader {
@@ -301,38 +302,31 @@ pub fn discover() -> Vec<AppEntry> {
         }
         apps.push(AppEntry {
             name: entry.name.clone(),
-            category: category_label(&entry.categories),
+            category: String::new(),
+            categories: split_categories(&entry.categories),
             command,
             icon: resolve_icon(&entry.icon),
         });
     }
 
-    // Append other graphical applications so the launcher has enough entries
-    // to scroll when a distribution ships many desktop files.
+    // Append the rest of the graphical applications, including the Kali tool
+    // groups, so the start menu mirrors what the desktop environment offers.
     let mut used: HashSet<String> = apps.iter().map(|app| app.name.to_lowercase()).collect();
     let mut programs: HashSet<String> = apps
         .iter()
         .filter_map(|app| app.command.first().cloned())
         .collect();
-    let allowed = [
-        "Utility",
-        "System",
-        "Graphics",
-        "Office",
-        "Development",
-        "Network",
-        "AudioVideo",
-        "Settings",
-    ];
     let mut extra = Vec::new();
     for entry in &entries {
         if entry.hidden || entry.terminal || entry.categories.is_empty() {
             continue;
         }
-        let in_scope = entry
-            .categories
-            .split(';')
-            .any(|category| allowed.contains(&category));
+        let in_scope = entry.categories.split(';').any(|category| {
+            category.starts_with("kali-")
+                || STANDARD_GROUPS
+                    .iter()
+                    .any(|(token, _, _)| *token == category)
+        });
         if !in_scope {
             continue;
         }
@@ -350,17 +344,224 @@ pub fn discover() -> Vec<AppEntry> {
         programs.insert(program.clone());
         extra.push(AppEntry {
             name: entry.name.clone(),
-            category: category_label(&entry.categories),
+            category: String::new(),
+            categories: split_categories(&entry.categories),
             command,
             icon: resolve_icon(&entry.icon),
         });
-        if apps.len() + extra.len() >= 18 {
+        if apps.len() + extra.len() >= 240 {
             break;
         }
     }
     extra.sort_by_key(|a| a.name.to_lowercase());
     apps.extend(extra);
     apps
+}
+
+fn split_categories(categories: &str) -> Vec<String> {
+    categories
+        .split(';')
+        .map(str::trim)
+        .filter(|category| !category.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Builds the start menu categories from the desktop environment's menu file.
+///
+/// Kali ships `kali-applications.menu`, whose top-level entries (Reconnaissance,
+/// Web Analysis, …) are what the system menu shows. Anything the menu does not
+/// cover is grouped by its XDG main category instead.
+pub fn discover_groups(apps: &mut [AppEntry], chinese: bool) -> Vec<AppGroup> {
+    let mut groups: Vec<AppGroup> = Vec::new();
+    let mut assigned = vec![false; apps.len()];
+
+    for (label, tokens) in system_groups(chinese) {
+        let members: Vec<usize> = apps
+            .iter()
+            .enumerate()
+            .filter(|(_, app)| app.categories.iter().any(|token| tokens.contains(token)))
+            .map(|(index, _)| index)
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        for index in &members {
+            assigned[*index] = true;
+        }
+        groups.push(AppGroup { label, members });
+    }
+
+    for (token, zh, en) in STANDARD_GROUPS {
+        let members: Vec<usize> = apps
+            .iter()
+            .enumerate()
+            .filter(|(index, app)| {
+                !assigned[*index] && app.categories.iter().any(|entry| entry == token)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        for index in &members {
+            assigned[*index] = true;
+        }
+        groups.push(AppGroup {
+            label: if chinese { zh } else { en }.to_string(),
+            members,
+        });
+    }
+
+    let rest: Vec<usize> = (0..apps.len()).filter(|index| !assigned[*index]).collect();
+    if !rest.is_empty() {
+        groups.push(AppGroup {
+            label: if chinese { "其他" } else { "Other" }.to_string(),
+            members: rest,
+        });
+    }
+
+    // Rows show the first group that claims them.
+    for group in &groups {
+        for index in &group.members {
+            if apps[*index].category.is_empty() {
+                apps[*index].category = group.label.clone();
+            }
+        }
+    }
+    groups
+}
+
+/// Top-level entries of the system application menu, in menu order.
+fn system_groups(chinese: bool) -> Vec<(String, Vec<String>)> {
+    const MENUS: [&str; 2] = [
+        "/etc/xdg/menus/applications-merged/kali-applications.menu",
+        "/etc/xdg/menus/applications.menu",
+    ];
+    for path in MENUS {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let groups = parse_menu(&text, chinese);
+        if !groups.is_empty() {
+            return groups;
+        }
+    }
+    Vec::new()
+}
+
+/// Walks the freedesktop menu XML and returns each top-level menu with the
+/// category tokens collected from its whole subtree.
+fn parse_menu(text: &str, chinese: bool) -> Vec<(String, Vec<String>)> {
+    struct Ctx {
+        name: String,
+        directory: Option<String>,
+        tokens: Vec<String>,
+    }
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut groups = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            break;
+        };
+        let raw = after[..close].trim();
+        rest = &after[close + 1..];
+        let closing = raw.starts_with('/');
+        let tag = raw.trim_start_matches('/').trim();
+        match tag {
+            "Menu" if !closing => stack.push(Ctx {
+                name: String::new(),
+                directory: None,
+                tokens: Vec::new(),
+            }),
+            "Menu" => {
+                let Some(ctx) = stack.pop() else {
+                    continue;
+                };
+                // Only menus directly below the root become sidebar entries.
+                if stack.len() != 1 {
+                    continue;
+                }
+                let label = ctx
+                    .directory
+                    .as_deref()
+                    .and_then(|file| directory_label(file, chinese))
+                    .unwrap_or(ctx.name);
+                let label = clean_label(&label);
+                if !label.is_empty() && !ctx.tokens.is_empty() {
+                    groups.push((label, ctx.tokens));
+                }
+            }
+            "Name" | "Directory" | "Category" if !closing => {
+                let end_tag = format!("</{tag}>");
+                let Some(end) = rest.find(&end_tag) else {
+                    break;
+                };
+                let value = rest[..end].trim().to_string();
+                rest = &rest[end + end_tag.len()..];
+                let Some(ctx) = stack.last_mut() else {
+                    continue;
+                };
+                match tag {
+                    "Name" => ctx.name = value,
+                    "Directory" => ctx.directory = Some(value),
+                    _ => {
+                        for ancestor in stack.iter_mut() {
+                            ancestor.tokens.push(value.clone());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    groups
+}
+
+/// Localised `Name` of a `*.directory` file, e.g. `01 - 侦察`.
+fn directory_label(file: &str, chinese: bool) -> Option<String> {
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join(".local/share/desktop-directories"));
+    }
+    dirs.push(PathBuf::from("/usr/local/share/desktop-directories"));
+    dirs.push(PathBuf::from("/usr/share/desktop-directories"));
+    for dir in dirs {
+        let Ok(text) = std::fs::read_to_string(dir.join(file)) else {
+            continue;
+        };
+        let mut plain = None;
+        let mut chinese_name = None;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("Name[zh_CN]=") {
+                chinese_name = Some(value.trim().to_string());
+            } else if let Some(value) = line.strip_prefix("Name=") {
+                plain = Some(value.trim().to_string());
+            }
+        }
+        if chinese && chinese_name.is_some() {
+            return chinese_name;
+        }
+        if plain.is_some() {
+            return plain;
+        }
+    }
+    None
+}
+
+/// Drops the bullet and the `01 - ` order prefix Kali puts in front of
+/// submenu titles; the sidebar order already carries that information.
+fn clean_label(label: &str) -> String {
+    let label = label.trim_start_matches(['•', ' ']).trim();
+    let digits = label.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0
+        && let Some(rest) = label[digits..].strip_prefix(" - ")
+    {
+        return rest.trim().to_string();
+    }
+    label.to_string()
 }
 
 fn scan_desktop_entries() -> Vec<DesktopEntry> {

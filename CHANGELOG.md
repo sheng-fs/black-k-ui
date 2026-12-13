@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Start menu categories are now taken from the desktop environment's own menu
+  definition (`kali-applications.menu`), so Kali's `01 - Reconnaissance` …
+  `17 - Services and Other Tools` groups appear with their localized names;
+  applications the menu does not cover fall back to their XDG main categories.
+  The category column scrolls when there are more groups than rows.
+
 - Bottom-left dock of draggable shortcuts. Defaults to the browser, the trash
   and the home folder; icons can be reordered by dragging, and applications
   dragged out of the start menu or off the status bar are added to the dock

@@ -58,7 +58,7 @@
 | Escritorio HUD | Información del sistema, archivos, memoria, lanzador, terminal, globo, paneles CPU / procesos / tráfico, teclado en pantalla |
 | Dock | Barra de accesos directos abajo a la izquierda: navegador, papelera y carpeta personal por defecto; arrastra iconos para reordenar y suéltalos desde el menú de inicio o la barra de estado para añadirlos |
 | Barras de estado | Arriba / abajo / izquierda / derecha, combinables; apps fijadas, tareas, bandeja, campana, reloj, energía |
-| Búsqueda de apps | Pulsa `Win` (`Super`) para abrir el menú, escribe para filtrar, `Enter` inicia el primero |
+| Búsqueda de apps | Pulsa `Win` (`Super`) para abrir el menú, escribe para filtrar, `Enter` inicia el primero. Las categorías siguen el menú del sistema (grupos 01–17 de Kali y luego XDG) |
 | Gestor de tareas | Clic en `CPU // LOAD` → gestor del sistema (`xfce4-taskmanager`, etc.), con panel integrado de reserva |
 | Wi-Fi | Clic en el icono de red: escanear, elegir SSID, introducir contraseña (`nmcli`), resultado en notificaciones |
 | Menú de energía | Suspender / reiniciar / apagar / cerrar sesión / cancelar, con confirmación |
