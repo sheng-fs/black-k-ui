@@ -63,5 +63,5 @@ Initial public release.
 - Child processes drop inherited capabilities before spawning (bubblewrap
   compatibility and least privilege).
 
-[Unreleased]: https://github.com/sheng-fs/blackk-ui/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/sheng-fs/blackk-ui/releases/tag/v0.1.0
+[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.1.0

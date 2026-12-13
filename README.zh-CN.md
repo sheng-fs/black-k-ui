@@ -1,6 +1,6 @@
 <div align="center">
 
-# BLACK//K UI
+# BLACK//K UI · 布莱克克
 
 **面向 Linux 的全屏科幻 HUD 桌面 —— Rust + egui，CPU 软件光栅化后直接输出到 DRM/KMS。**
 
