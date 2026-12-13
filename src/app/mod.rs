@@ -275,6 +275,64 @@ impl Default for StatusBarHits {
     }
 }
 
+/// One shortcut in the bottom-left application dock.
+#[derive(Clone, PartialEq, Eq)]
+enum DockItem {
+    /// Application discovered from the XDG menus, stored by display name.
+    App(String),
+    /// The per-user trash folder (`~/.local/share/Trash/files`).
+    Trash,
+    /// The user's home folder.
+    Home,
+}
+
+impl DockItem {
+    fn token(&self) -> String {
+        match self {
+            DockItem::App(name) => format!("app:{name}"),
+            DockItem::Trash => "trash".to_string(),
+            DockItem::Home => "home".to_string(),
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "trash" => Some(DockItem::Trash),
+            "home" => Some(DockItem::Home),
+            _ => token
+                .strip_prefix("app:")
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| DockItem::App(name.to_string())),
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            DockItem::App(name) => name,
+            DockItem::Trash => "TRASH",
+            DockItem::Home => "HOME",
+        }
+    }
+}
+
+/// Where an icon drag started.
+#[derive(Clone, Copy)]
+enum DragSource {
+    /// Slot in the bottom-left dock.
+    Dock(usize),
+    /// Application index from a status-bar shortcut.
+    App(usize),
+    /// Window id of a status-bar task button.
+    Task(u64),
+}
+
+/// Press-and-drag state for a dock icon or a status-bar icon.
+struct IconDrag {
+    source: DragSource,
+    start: Pos2,
+}
+
 /// One entry in the message centre.
 #[derive(Clone)]
 struct Notification {
@@ -311,7 +369,12 @@ pub struct Hud {
     apps: Vec<AppEntry>,
     app_icons: Vec<Option<TextureHandle>>,
     app_icons_ready: bool,
-    app_rects: Vec<(usize, Rect)>,
+    /// Shortcuts shown in the bottom-left dock (applications plus trash/home).
+    dock: Vec<DockItem>,
+    /// Dock slot of each drawn icon.
+    dock_rects: Vec<(usize, Rect)>,
+    /// Icon currently being dragged out of the dock or off a status bar.
+    icon_drag: Option<IconDrag>,
     launcher_offset: usize,
     launcher_rect: Rect,
     /// Application index mapped to each live window, for status bar task icons.
@@ -452,6 +515,7 @@ impl Hud {
             "实心" => CursorStyle::Solid,
             _ => CursorStyle::Accent,
         };
+        let dock = dock_from_settings(&settings.dock, &apps).unwrap_or_else(|| default_dock(&apps));
         let mut hud = Self {
             last_time: 0.0,
             fps: 0.0,
@@ -478,7 +542,9 @@ impl Hud {
             apps,
             app_icons,
             app_icons_ready: false,
-            app_rects: Vec::new(),
+            dock,
+            dock_rects: Vec::new(),
+            icon_drag: None,
             launcher_offset: 0,
             launcher_rect: Rect::NOTHING,
             window_apps: HashMap::new(),
@@ -933,6 +999,10 @@ impl Hud {
                         if let Some(drag) = self.drag.take() {
                             self.remember_window(drag.id);
                             self.synced_windows.remove(&drag.id);
+                        }
+                        if let Some(drag) = self.icon_drag.take() {
+                            self.finish_icon_drag(drag, cursor);
+                            continue;
                         }
                         if captured {
                             continue;
@@ -1956,28 +2026,16 @@ impl Hud {
                 self.lock_session();
                 return true;
             }
-            // Task list buttons: focus / minimize / restore.
+            // Task list buttons: a click restores the window, a drag can drop
+            // the application into the dock.
             for (id, rect) in &bar.tasks {
-                if !rect.contains(cursor) {
-                    continue;
+                if rect.contains(cursor) {
+                    self.icon_drag = Some(IconDrag {
+                        source: DragSource::Task(*id),
+                        start: cursor,
+                    });
+                    return true;
                 }
-                let id = *id;
-                let focused = self.wl_focus == Some(id);
-                let state = self.win_states.entry(id).or_default();
-                if state.minimized {
-                    state.minimized = false;
-                    self.wl_focus = Some(id);
-                } else if focused {
-                    state.minimized = true;
-                    self.wl_focus = None;
-                } else {
-                    state.minimized = false;
-                    self.wl_focus = Some(id);
-                }
-                if let Some(wayland) = self.wayland.as_ref() {
-                    wayland.submit(WlInput::Focus(self.wl_focus));
-                }
-                return true;
             }
             if bar.show_desktop.contains(cursor) {
                 let any_visible = self.win_states.values().any(|state| !state.minimized);
@@ -1994,7 +2052,10 @@ impl Hud {
             }
             for (index, rect) in &bar.pinned {
                 if rect.contains(cursor) {
-                    self.launch_app(*index);
+                    self.icon_drag = Some(IconDrag {
+                        source: DragSource::App(*index),
+                        start: cursor,
+                    });
                     return true;
                 }
             }
@@ -2060,11 +2121,17 @@ impl Hud {
             }
         }
 
-        for (index, rect) in self.app_rects.clone() {
-            if rect.contains(cursor) {
-                self.launch_app(index);
-                return true;
-            }
+        if let Some(slot) = self
+            .dock_rects
+            .iter()
+            .find(|(_, rect)| rect.contains(cursor))
+            .map(|(slot, _)| *slot)
+        {
+            self.icon_drag = Some(IconDrag {
+                source: DragSource::Dock(slot),
+                start: cursor,
+            });
+            return true;
         }
         for (index, rect) in self.files_hit.clone() {
             if rect.contains(cursor) {
@@ -2142,11 +2209,11 @@ impl Hud {
             .collect()
     }
 
-    /// Bottom-left application launcher with icons from the system themes.
+    /// Bottom-left application dock: draggable shortcuts to apps, trash and home.
     fn draw_launcher(&mut self, painter: &Painter, rect: Rect) {
-        let inner = panel(painter, rect, "APPS // LAUNCHER");
-        self.app_rects.clear();
-        if self.apps.is_empty() || inner.height() < 34.0 {
+        let inner = panel(painter, rect, "APPS // DOCK");
+        self.dock_rects.clear();
+        if self.dock.is_empty() || inner.height() < 34.0 {
             return;
         }
         let columns = 3usize;
@@ -2154,69 +2221,53 @@ impl Hud {
         let cell_width = inner.width() / columns as f32;
         let cell_height = inner.height() / rows as f32;
         let icon_size = (cell_height - 15.0).clamp(16.0, 34.0).min(cell_width - 8.0);
-        let pages = self.apps.len().div_ceil(columns);
+        let pages = self.dock.len().div_ceil(columns);
         let max_offset = pages.saturating_sub(rows);
         self.launcher_offset = self.launcher_offset.min(max_offset);
         let start = self.launcher_offset * columns;
+        let dragging = self.icon_drag.as_ref().and_then(|drag| match drag.source {
+            DragSource::Dock(slot) => Some(slot),
+            _ => None,
+        });
+        let drop_slot = self.dock_drop_slot(self.cursor.unwrap_or(Pos2::ZERO));
+        let items = self.dock.clone();
 
-        for (index, app) in self
-            .apps
-            .iter()
-            .enumerate()
-            .skip(start)
-            .take(columns * rows)
-        {
-            let slot = index - start;
-            let column = slot % columns;
-            let row = slot / columns;
+        for (slot, item) in items.iter().enumerate().skip(start).take(columns * rows) {
             let cell = Rect::from_min_size(
                 pos2(
-                    inner.min.x + column as f32 * cell_width,
-                    inner.min.y + row as f32 * cell_height,
+                    inner.min.x + (slot - start) as f32 % columns as f32 * cell_width,
+                    inner.min.y + ((slot - start) / columns) as f32 * cell_height,
                 ),
                 vec2(cell_width, cell_height),
             );
             let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
-            if hovered {
+            let hidden = dragging == Some(slot);
+            if hovered && !hidden {
                 painter.rect_filled(cell.shrink(2.0), 2.0, THEME.panel_alt);
+            }
+            if Some(slot) == drop_slot && dragging.is_some_and(|from| from != slot) {
+                painter.rect_stroke(
+                    cell.shrink(2.0),
+                    2.0,
+                    Stroke::new(1.0, THEME.accent),
+                    StrokeKind::Inside,
+                );
             }
             let icon_rect = Rect::from_center_size(
                 pos2(cell.center().x, cell.min.y + icon_size * 0.5 + 2.0),
                 vec2(icon_size, icon_size),
             );
-            match &self.app_icons[index] {
-                Some(texture) => {
-                    painter.image(
-                        texture.id(),
-                        icon_rect,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                None => {
-                    painter.rect_stroke(
-                        icon_rect,
-                        3.0,
-                        Stroke::new(1.0, THEME.line),
-                        StrokeKind::Inside,
-                    );
-                    painter.text(
-                        icon_rect.center(),
-                        Align2::CENTER_CENTER,
-                        app.name.chars().next().unwrap_or('?').to_string(),
-                        FontId::monospace(icon_size * 0.5),
-                        THEME.accent,
-                    );
-                }
+            if !hidden {
+                self.draw_dock_icon(painter, icon_rect, item);
             }
             painter.text(
                 pos2(cell.center().x, icon_rect.max.y + 7.0),
                 Align2::CENTER_CENTER,
-                clamp_text(&app.name, 13),
+                clamp_text(item.label(), 13),
                 FontId::monospace(8.0),
                 if hovered { THEME.text } else { THEME.muted },
             );
-            self.app_rects.push((index, cell));
+            self.dock_rects.push((slot, cell));
         }
 
         if max_offset > 0 {
@@ -2228,6 +2279,245 @@ impl Hud {
                 THEME.muted,
             );
         }
+        if let (Some(drag), Some(cursor)) = (self.icon_drag.as_ref(), self.cursor)
+            && (cursor - drag.start).length() > 8.0
+        {
+            match drag.source {
+                DragSource::Dock(slot) => {
+                    if let Some(item) = items.get(slot) {
+                        self.draw_dock_ghost(painter, cursor, Some(item.label()), None);
+                    }
+                }
+                DragSource::App(index) => self.draw_dock_ghost(painter, cursor, None, Some(index)),
+                DragSource::Task(id) => {
+                    if let Some(index) = self.window_apps.get(&id).copied() {
+                        self.draw_dock_ghost(painter, cursor, None, Some(index));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws one dock shortcut icon, falling back to a letter or a glyph.
+    fn draw_dock_icon(&self, painter: &Painter, area: Rect, item: &DockItem) {
+        match item {
+            DockItem::App(name) => match self.apps.iter().position(|app| app.name == *name) {
+                Some(index) => draw_app_icon(painter, area, index, &self.apps, &self.app_icons),
+                None => {
+                    painter.rect_stroke(
+                        area,
+                        3.0,
+                        Stroke::new(1.0, THEME.line),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        area.center(),
+                        Align2::CENTER_CENTER,
+                        "?",
+                        FontId::monospace(area.width() * 0.5),
+                        THEME.muted,
+                    );
+                }
+            },
+            DockItem::Trash => draw_trash_glyph(painter, area),
+            DockItem::Home => draw_home_glyph(painter, area),
+        }
+    }
+
+    /// Icon following the pointer while dragging, with the drop frame.
+    fn draw_dock_ghost(
+        &self,
+        painter: &Painter,
+        cursor: Pos2,
+        label: Option<&str>,
+        app: Option<usize>,
+    ) {
+        let ghost = Rect::from_center_size(cursor, vec2(28.0, 28.0));
+        painter.rect_filled(ghost.expand(3.0), 4.0, THEME.panel_alt);
+        painter.rect_stroke(
+            ghost.expand(3.0),
+            4.0,
+            Stroke::new(1.0, THEME.accent),
+            StrokeKind::Inside,
+        );
+        match (label, app) {
+            (_, Some(index)) => draw_app_icon(painter, ghost, index, &self.apps, &self.app_icons),
+            (Some(name), None) => {
+                painter.text(
+                    ghost.center(),
+                    Align2::CENTER_CENTER,
+                    clamp_text(name, 4),
+                    FontId::monospace(6.5),
+                    THEME.text,
+                );
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Nearest dock slot for the pointer, or `None` when it is outside.
+    fn dock_drop_slot(&self, cursor: Pos2) -> Option<usize> {
+        if self.dock_rects.is_empty() || !self.launcher_rect.contains(cursor) {
+            return None;
+        }
+        self.dock_rects
+            .iter()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.center() - cursor).length_sq();
+                let db = (b.center() - cursor).length_sq();
+                da.total_cmp(&db)
+            })
+            .map(|(slot, _)| *slot)
+    }
+
+    /// Runs the click or drop when a dock/status-bar icon is released.
+    fn finish_icon_drag(&mut self, drag: IconDrag, cursor: Pos2) {
+        let moved = (cursor - drag.start).length() > 8.0;
+        let over_dock = self.launcher_rect.contains(cursor);
+        match drag.source {
+            DragSource::Dock(slot) => {
+                if !moved {
+                    self.activate_dock(slot);
+                } else if over_dock {
+                    if let Some(target) = self.dock_drop_slot(cursor) {
+                        self.move_dock_item(slot, target);
+                    }
+                } else {
+                    self.remove_dock_item(slot);
+                }
+            }
+            DragSource::App(index) => {
+                if moved {
+                    if over_dock {
+                        self.add_to_dock(index);
+                    }
+                } else {
+                    self.launch_app(index);
+                }
+            }
+            DragSource::Task(id) => {
+                if moved {
+                    if over_dock && let Some(index) = self.window_apps.get(&id).copied() {
+                        self.add_to_dock(index);
+                    }
+                } else {
+                    self.activate_task(id);
+                }
+            }
+        }
+    }
+
+    /// Launches the shortcut stored in one dock slot.
+    fn activate_dock(&mut self, slot: usize) {
+        let Some(item) = self.dock.get(slot).cloned() else {
+            return;
+        };
+        match item {
+            DockItem::App(name) => {
+                if let Some(index) = self.apps.iter().position(|app| app.name == name) {
+                    self.launch_app(index);
+                } else {
+                    self.notify(tr("应用不存在", "APP MISSING"), &name, THEME.accent_dim);
+                }
+            }
+            DockItem::Home => {
+                self.files_dir = home_dir();
+                self.files_scroll = 0;
+                self.refresh_files();
+                let label = self.files_dir.to_string_lossy().into_owned();
+                self.notify("FILES", &label, THEME.accent);
+            }
+            DockItem::Trash => {
+                let trash = home_dir().join(".local/share/Trash/files");
+                if trash.is_dir() {
+                    self.files_dir = trash;
+                    self.files_scroll = 0;
+                    self.refresh_files();
+                    self.notify("FILES", tr("回收站", "Trash"), THEME.accent);
+                } else {
+                    self.notify(
+                        tr("回收站为空", "TRASH EMPTY"),
+                        tr("没有可显示的文件", "Nothing to show"),
+                        THEME.accent_dim,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Focuses / minimizes a running window from its status-bar task button.
+    fn activate_task(&mut self, id: u64) {
+        let focused = self.wl_focus == Some(id);
+        let state = self.win_states.entry(id).or_default();
+        if state.minimized {
+            state.minimized = false;
+            self.wl_focus = Some(id);
+        } else if focused {
+            state.minimized = true;
+            self.wl_focus = None;
+        } else {
+            state.minimized = false;
+            self.wl_focus = Some(id);
+        }
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(self.wl_focus));
+        }
+    }
+
+    /// Adds an application to the end of the dock (dropped from a status bar).
+    fn add_to_dock(&mut self, index: usize) {
+        let Some(app) = self.apps.get(index) else {
+            return;
+        };
+        let name = app.name.clone();
+        if self
+            .dock
+            .iter()
+            .any(|item| matches!(item, DockItem::App(existing) if *existing == name))
+        {
+            self.notify(
+                "DOCK",
+                tr("该应用已在应用栏中", "Already in the dock"),
+                THEME.accent_dim,
+            );
+            return;
+        }
+        self.dock.push(DockItem::App(name.clone()));
+        self.persist_dock();
+        self.notify(tr("已添加到应用栏", "ADDED TO DOCK"), &name, THEME.accent);
+    }
+
+    /// Reorders the dock after a drag.
+    fn move_dock_item(&mut self, from: usize, to: usize) {
+        if from == to || from >= self.dock.len() {
+            return;
+        }
+        let item = self.dock.remove(from);
+        let target = to.min(self.dock.len());
+        self.dock.insert(target, item);
+        self.persist_dock();
+    }
+
+    /// Drops a dragged shortcut outside the dock; folders stay put.
+    fn remove_dock_item(&mut self, slot: usize) {
+        if !matches!(self.dock.get(slot), Some(DockItem::App(_))) {
+            return;
+        }
+        if let Some(DockItem::App(name)) = self.dock.get(slot).cloned() {
+            self.dock.remove(slot);
+            self.persist_dock();
+            self.notify(
+                tr("已从应用栏移除", "REMOVED FROM DOCK"),
+                &name,
+                THEME.accent_dim,
+            );
+        }
+    }
+
+    fn persist_dock(&mut self) {
+        let tokens: Vec<String> = self.dock.iter().map(DockItem::token).collect();
+        self.settings.dock = tokens.join(";");
+        self.settings.save();
     }
 
     /// Windows-key start menu: icon grid floating above the status bar.
@@ -4993,6 +5283,7 @@ impl Hud {
             || self.context_open
             || self.settings_open
             || self.drag.is_some()
+            || self.icon_drag.is_some()
             || !self.pressed.is_empty()
             || self
                 .wayland
@@ -5171,6 +5462,13 @@ impl Hud {
                 DragMode::Resize => resize_cursor_for(drag.edge),
             };
         }
+        if self
+            .icon_drag
+            .as_ref()
+            .is_some_and(|drag| (cursor - drag.start).length() > 8.0)
+        {
+            return CursorKind::Move;
+        }
         if self.tm_open {
             let over = self.tm_close.contains(cursor)
                 || self.tm_kill.contains(cursor)
@@ -5327,7 +5625,10 @@ impl Hud {
         {
             return CursorKind::Hand;
         }
-        if self.app_rects.iter().any(|(_, rect)| rect.contains(cursor))
+        if self
+            .dock_rects
+            .iter()
+            .any(|(_, rect)| rect.contains(cursor))
             || self.files_hit.iter().any(|(_, rect)| rect.contains(cursor))
         {
             return CursorKind::Hand;
@@ -5755,6 +6056,106 @@ fn draw_show_desktop_glyph(painter: &Painter, rect: Rect, cursor: Option<Pos2>) 
         Rect::from_min_size(inner.min + vec2(2.0, 2.0), inner.size() * 0.55),
         0.0,
         THEME.accent_dim,
+    );
+}
+
+/// Default dock shortcuts: the browser, then the trash and the home folder.
+fn default_dock(apps: &[AppEntry]) -> Vec<DockItem> {
+    let mut items = Vec::new();
+    if let Some(browser) = apps.iter().find(|app| is_browser(&app.name)) {
+        items.push(DockItem::App(browser.name.clone()));
+    }
+    items.push(DockItem::Trash);
+    items.push(DockItem::Home);
+    items
+}
+
+/// Restores the persisted dock, dropping shortcuts whose app disappeared.
+fn dock_from_settings(raw: &str, apps: &[AppEntry]) -> Option<Vec<DockItem>> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let items: Vec<DockItem> = raw
+        .split(';')
+        .filter_map(DockItem::from_token)
+        .filter(|item| match item {
+            DockItem::App(name) => apps.iter().any(|app| app.name == *name),
+            _ => true,
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// Whether an application looks like a web browser.
+fn is_browser(name: &str) -> bool {
+    let name = name.to_lowercase();
+    [
+        "firefox", "chromium", "chrome", "brave", "edge", "epiphany", "falkon", "midori", "opera",
+        "vivaldi", "browser",
+    ]
+    .iter()
+    .any(|needle| name.contains(needle))
+}
+
+/// Trash-can glyph used by the dock shortcut.
+fn draw_trash_glyph(painter: &Painter, area: Rect) {
+    let side = area.width().min(area.height());
+    let body = Rect::from_center_size(
+        area.center() + vec2(0.0, side * 0.08),
+        vec2(side * 0.62, side * 0.68),
+    );
+    painter.rect_stroke(
+        body,
+        2.0,
+        Stroke::new(1.0, THEME.accent),
+        StrokeKind::Inside,
+    );
+    let lid = body.min.y;
+    painter.line_segment(
+        [
+            pos2(body.min.x - side * 0.1, lid),
+            pos2(body.max.x + side * 0.1, lid),
+        ],
+        Stroke::new(1.0, THEME.accent),
+    );
+    painter.line_segment(
+        [
+            pos2(area.center().x - side * 0.12, lid - side * 0.12),
+            pos2(area.center().x + side * 0.12, lid - side * 0.12),
+        ],
+        Stroke::new(1.0, THEME.accent),
+    );
+    for offset in [-0.16, 0.0, 0.16] {
+        let x = area.center().x + side * offset;
+        painter.line_segment(
+            [pos2(x, lid + side * 0.12), pos2(x, body.max.y - side * 0.1)],
+            Stroke::new(1.0, THEME.accent_dim),
+        );
+    }
+}
+
+/// Folder glyph used by the home shortcut.
+fn draw_home_glyph(painter: &Painter, area: Rect) {
+    let side = area.width().min(area.height());
+    let center = area.center();
+    let roof = vec2(side * 0.5, side * 0.34);
+    painter.add(Shape::closed_line(
+        vec![
+            pos2(center.x, center.y - roof.y),
+            pos2(center.x + roof.x, center.y - roof.y + side * 0.2),
+            pos2(center.x - roof.x, center.y - roof.y + side * 0.2),
+        ],
+        Stroke::new(1.0, THEME.accent),
+    ));
+    let body = Rect::from_center_size(
+        center + vec2(0.0, side * 0.14),
+        vec2(side * 0.72, side * 0.46),
+    );
+    painter.rect_stroke(
+        body,
+        2.0,
+        Stroke::new(1.0, THEME.accent),
+        StrokeKind::Inside,
     );
 }
 

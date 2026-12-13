@@ -61,7 +61,7 @@ disp.present_argb(renderer.pixels());
 
 ### 绘制顺序（自底向上）
 
-1. 壁纸（压暗）与 HUD 面板（系统/文件/内存/启动器/终端/地球/CPU/任务/网络/键盘）
+1. 壁纸（压暗）与 HUD 面板（系统/文件/内存/应用栏/终端/地球/CPU/任务/网络/键盘）
 2. 应用窗口（全屏矩形，按 HUD 窗口几何缩放绘制客户端画面）
 3. 顶栏 `BLACK//K`
 4. 状态栏（四边，可多条）
@@ -76,7 +76,7 @@ disp.present_argb(renderer.pixels());
 
 ### 命中顺序（`handle_hud_click`）
 
-锁屏 → 任务管理器（模态）→ 威胁地图 → 电源菜单 → 设置 → WiFi 面板 → 通知中心 → 右键菜单 → 开始菜单 → 托盘弹窗 → 各状态栏按钮（网络/铃铛/托盘应用/托盘/电源/开始/设置/锁/固定应用/任务/显示桌面）→ 应用窗口 → CPU 面板 → 地球面板 → 虚拟键盘 → 最小化条 → 启动器/文件区。
+锁屏 → 任务管理器（模态）→ 威胁地图 → 电源菜单 → 设置 → WiFi 面板 → 通知中心 → 右键菜单 → 开始菜单 → 托盘弹窗 → 各状态栏按钮（网络/铃铛/托盘应用/托盘/电源/开始/设置/锁/固定应用/任务/显示桌面）→ 应用窗口 → CPU 面板 → 地球面板 → 虚拟键盘 → 最小化条 → 应用栏/文件区。
 
 ### 浮层细节
 
@@ -173,7 +173,7 @@ X11 应用（Firefox 等）通过 `xdotool` 同步几何：
 ## 11. 设置与持久化
 
 - 路径：`~/.config/blackk-ui/settings.conf`，每次修改立即落盘；
-- 保存的键：`fps_cap`、`idle_fps`、`bars`、`pinned`、`cursor_scale`、`cursor_style`、`lock_on_start`、`window`、`window_maximized`、`accent`、`wallpaper`、`keyboard`、`key_effect`、`sound`、`ui_scale`；
+- 保存的键：`fps_cap`、`idle_fps`、`bars`、`pinned`、`dock`、`cursor_scale`、`cursor_style`、`lock_on_start`、`window`、`window_maximized`、`accent`、`wallpaper`、`keyboard`、`key_effect`、`sound`、`ui_scale`；
 - 主题通过 `static THEME: ThemeHandle`（`UnsafeCell<Theme>` + `Deref`）全局可读，强调色由设置热切换。
 
 ## 12. 构建与打包

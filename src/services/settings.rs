@@ -62,6 +62,9 @@ pub struct Settings {
     /// Names of the applications pinned to the status bar (`;` separated).
     /// Empty means "fall back to the first launcher entries".
     pub pinned: String,
+    /// Shortcuts in the bottom-left dock (`;` separated): `app:<name>`,
+    /// `trash` or `home`. Empty means "use the built-in defaults".
+    pub dock: String,
     /// Show the login/lock screen when the HUD starts.
     pub lock_on_start: bool,
     /// Last application window geometry: `(x, y, width, height)`.
@@ -97,6 +100,7 @@ impl Default for Settings {
             cursor_scale: 1.0,
             cursor_style: String::from("默认"),
             pinned: String::new(),
+            dock: String::new(),
             lock_on_start: false,
             window: None,
             window_maximized: false,
@@ -173,6 +177,15 @@ impl Settings {
                         .collect();
                     settings.pinned = names.join(";");
                 }
+                "dock" => {
+                    let items: Vec<String> = value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|token| !token.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    settings.dock = items.join(";");
+                }
                 "lock_on_start" => settings.lock_on_start = value == "true" || value == "1",
                 "window" => {
                     let parts: Vec<f32> = value
@@ -238,6 +251,7 @@ impl Settings {
             self.lock_on_start
         );
         text.push_str(&format!("pinned={}\n", self.pinned));
+        text.push_str(&format!("dock={}\n", self.dock));
         if let Some((x, y, w, h)) = self.window {
             text.push_str(&format!("window={x:.0},{y:.0},{w:.0},{h:.0}\n"));
         }
