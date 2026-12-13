@@ -59,7 +59,7 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | Area | Capability |
 | :--- | :--- |
 | HUD desktop | System info, files, memory, app launcher, terminal, globe, CPU / process / traffic panels, on-screen keyboard |
-| Dock | Bottom-left shortcut bar: browser, trash and home by default; drag icons to reorder, drag app icons off the status bar to add them |
+| Dock | Bottom-left shortcut bar: browser, trash and home by default; drag icons to reorder, drag app icons from the start menu or the status bar to add them |
 | Status bars | Top / bottom / left / right, any combination; pinned apps, task buttons, system tray icons, notification bell, clock, power |
 | App search | Tap `Super` (`Win`) to open the start menu; type to filter apps, `Enter` launches the first result |
 | Task manager | Click the `CPU // LOAD` panel — launches the system task manager (`xfce4-taskmanager`, `gnome-system-monitor`, …) with a built-in fallback |

@@ -10,10 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Added
 
 - Bottom-left dock of draggable shortcuts. Defaults to the browser, the trash
-  and the home folder; icons can be reordered by dragging, and application
-  icons dragged off the status bar are added to the dock (dragging an app icon
-  out of the dock removes it). The layout is persisted as `dock=` in
-  `~/.config/blackk-ui/settings.conf`.
+  and the home folder; icons can be reordered by dragging, and applications
+  dragged out of the start menu or off the status bar are added to the dock
+  (dragging an app icon out of the dock removes it). The layout is persisted as
+  `dock=` in `~/.config/blackk-ui/settings.conf`.
 
 ### Planned
 

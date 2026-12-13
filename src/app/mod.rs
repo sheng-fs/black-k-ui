@@ -1504,6 +1504,7 @@ impl Hud {
             self.map_hits = MapHits::default();
         }
 
+        self.draw_drag_ghost(painter);
         self.cursor_kind = self.hover_cursor();
         if let Some(cursor) = self.cursor {
             draw_cursor(
@@ -1887,8 +1888,13 @@ impl Hud {
             }
             for (index, rect) in self.start_item_hits.clone() {
                 if rect.contains(cursor) {
-                    self.launch_app(index);
+                    // Close the menu so the dock is visible, then resolve the
+                    // click on release: a tap launches, a drag adds to the dock.
                     self.start_open = false;
+                    self.icon_drag = Some(IconDrag {
+                        source: DragSource::App(index),
+                        start: cursor,
+                    });
                     return true;
                 }
             }
@@ -2279,20 +2285,26 @@ impl Hud {
                 THEME.muted,
             );
         }
-        if let (Some(drag), Some(cursor)) = (self.icon_drag.as_ref(), self.cursor)
-            && (cursor - drag.start).length() > 8.0
-        {
-            match drag.source {
-                DragSource::Dock(slot) => {
-                    if let Some(item) = items.get(slot) {
-                        self.draw_dock_ghost(painter, cursor, Some(item.label()), None);
-                    }
+    }
+
+    /// Ghost icon following the pointer while a shortcut is dragged.
+    fn draw_drag_ghost(&self, painter: &Painter) {
+        let (Some(drag), Some(cursor)) = (self.icon_drag.as_ref(), self.cursor) else {
+            return;
+        };
+        if (cursor - drag.start).length() <= 8.0 {
+            return;
+        }
+        match drag.source {
+            DragSource::Dock(slot) => {
+                if let Some(item) = self.dock.get(slot) {
+                    self.draw_dock_ghost(painter, cursor, Some(item.label()), None);
                 }
-                DragSource::App(index) => self.draw_dock_ghost(painter, cursor, None, Some(index)),
-                DragSource::Task(id) => {
-                    if let Some(index) = self.window_apps.get(&id).copied() {
-                        self.draw_dock_ghost(painter, cursor, None, Some(index));
-                    }
+            }
+            DragSource::App(index) => self.draw_dock_ghost(painter, cursor, None, Some(index)),
+            DragSource::Task(id) => {
+                if let Some(index) = self.window_apps.get(&id).copied() {
+                    self.draw_dock_ghost(painter, cursor, None, Some(index));
                 }
             }
         }
