@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Console entries (`Terminal=true`) are discovered as well and run inside the
+  built-in shell instead of opening another terminal window: launching one
+  interrupts the current command and types the tool into the HUD terminal.
+  Kali's `exec-in-shell` wrapper is unwrapped so the real command is used.
 - Start menu categories are now taken from the desktop environment's own menu
   definition (`kali-applications.menu`), so Kali's `01 - Reconnaissance` …
   `17 - Services and Other Tools` groups appear with their localized names;

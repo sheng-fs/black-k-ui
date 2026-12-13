@@ -66,7 +66,7 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | Wi-Fi | Click the network glyph: scan, pick an SSID, enter the passphrase (`nmcli`), results mirrored into the notification centre |
 | Power menu | Suspend / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |
 | Threat map | Click the globe for a Robinson-projection world map with meteor-style DDoS attacks; falls back to simulated data offline |
-| Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs |
+| Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs. Console apps (`Terminal=true`) launched from the menu run in this shell |
 | X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close |
 | Settings | Up to 240 FPS, status-bar layout, lock screen, accent colour, wallpaper, cursor, key effects, sound, UI scale |
 | Lock screen | PAM-based system password, optional lock on startup |

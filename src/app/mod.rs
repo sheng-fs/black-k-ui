@@ -2184,6 +2184,28 @@ impl Hud {
             return;
         };
         let name = app.name.clone();
+        // Console tools run in the built-in shell instead of opening a
+        // separate terminal window.
+        if app.terminal {
+            let command = app.command_line();
+            match self.terminal.as_mut() {
+                Some(terminal) => {
+                    terminal.write(b"\x03");
+                    terminal.write(format!("{command}\n").as_bytes());
+                    self.wl_focus = None;
+                    if let Some(wayland) = self.wayland.as_ref() {
+                        wayland.submit(WlInput::Focus(None));
+                    }
+                    self.notify(
+                        tr("已在终端运行", "RUNNING IN TERMINAL"),
+                        &name,
+                        THEME.accent,
+                    );
+                }
+                None => self.notify(tr("终端不可用", "TERMINAL UNAVAILABLE"), &name, THEME.warn),
+            }
+            return;
+        }
         app.launch();
         self.pending_app = Some(index);
         self.notify("APP LAUNCHED", &name, THEME.accent);

@@ -16,8 +16,33 @@ pub struct AppEntry {
     pub category: String,
     /// Raw `Categories=` tokens of the desktop file.
     pub categories: Vec<String>,
+    /// `Terminal=true` entries run inside the HUD terminal instead of a window.
+    pub terminal: bool,
     command: Vec<String>,
     pub icon: Option<PathBuf>,
+}
+
+impl AppEntry {
+    /// Shell command line for running this entry inside the built-in terminal.
+    pub fn command_line(&self) -> String {
+        self.command
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Quotes one argv element so the shell reads it back verbatim.
+fn shell_quote(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+^,".contains(c));
+    if plain {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 /// One category shown in the start menu sidebar.
@@ -304,6 +329,7 @@ pub fn discover() -> Vec<AppEntry> {
             name: entry.name.clone(),
             category: String::new(),
             categories: split_categories(&entry.categories),
+            terminal: false,
             command,
             icon: resolve_icon(&entry.icon),
         });
@@ -311,6 +337,7 @@ pub fn discover() -> Vec<AppEntry> {
 
     // Append the rest of the graphical applications, including the Kali tool
     // groups, so the start menu mirrors what the desktop environment offers.
+    // Console tools are kept: they run inside the HUD terminal.
     let mut used: HashSet<String> = apps.iter().map(|app| app.name.to_lowercase()).collect();
     let mut programs: HashSet<String> = apps
         .iter()
@@ -318,7 +345,7 @@ pub fn discover() -> Vec<AppEntry> {
         .collect();
     let mut extra = Vec::new();
     for entry in &entries {
-        if entry.hidden || entry.terminal || entry.categories.is_empty() {
+        if entry.hidden || entry.categories.is_empty() {
             continue;
         }
         let in_scope = entry.categories.split(';').any(|category| {
@@ -330,26 +357,43 @@ pub fn discover() -> Vec<AppEntry> {
         if !in_scope {
             continue;
         }
-        let command = exec_args(&entry.exec);
+        let mut command = exec_args(&entry.exec);
+        // Kali wraps console tools in a terminal helper; keep the inner
+        // command so it can run in the HUD terminal.
+        if entry.terminal
+            && command
+                .first()
+                .is_some_and(|program| program.ends_with("/kali-menu/exec-in-shell"))
+        {
+            command.remove(0);
+        }
         let Some(program) = command.first() else {
             continue;
         };
+        // Console helpers share one wrapper binary, so dedupe them by their
+        // full command line instead of the program path.
+        let key = if entry.terminal {
+            command.join(" ")
+        } else {
+            program.clone()
+        };
         if entry.name.trim().is_empty()
             || used.contains(&entry.name.to_lowercase())
-            || programs.contains(program)
+            || programs.contains(&key)
         {
             continue;
         }
         used.insert(entry.name.to_lowercase());
-        programs.insert(program.clone());
+        programs.insert(key);
         extra.push(AppEntry {
             name: entry.name.clone(),
             category: String::new(),
             categories: split_categories(&entry.categories),
+            terminal: entry.terminal,
             command,
             icon: resolve_icon(&entry.icon),
         });
-        if apps.len() + extra.len() >= 240 {
+        if apps.len() + extra.len() >= 300 {
             break;
         }
     }
