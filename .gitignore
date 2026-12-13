@@ -4,6 +4,9 @@
 **/*.rs.bk
 *.pdb
 
+# Release tarballs
+/dist/
+
 # IDE / editor
 .idea/
 .vscode/
