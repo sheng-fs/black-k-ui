@@ -81,6 +81,8 @@ pub struct Settings {
     pub key_effect: String,
     /// Whether generated UI sound effects are played.
     pub sound: bool,
+    /// Sound style: `合成`, `复古`, `柔和` or `自定义`.
+    pub sound_pack: String,
     /// Interface scale: `自动`, `100%`, `125%`, `150%` or `200%`.
     pub ui_scale: String,
     /// Run console applications in an external terminal instead of the
@@ -114,6 +116,7 @@ impl Default for Settings {
             keyboard: true,
             key_effect: String::from("标准"),
             sound: true,
+            sound_pack: String::from("合成"),
             ui_scale: String::from("自动"),
             terminal_external: false,
             terminal_bg: String::from("默认"),
@@ -228,6 +231,11 @@ impl Settings {
                     }
                 }
                 "sound" => settings.sound = value == "true" || value == "1",
+                "sound_pack" => {
+                    if matches!(value, "合成" | "复古" | "柔和" | "自定义") {
+                        settings.sound_pack = value.to_string();
+                    }
+                }
                 "terminal_external" => {
                     settings.terminal_external = value == "true" || value == "1";
                 }
@@ -256,6 +264,16 @@ impl Settings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let _ = std::fs::write(path, self.render());
+    }
+
+    /// Path of the settings file.
+    pub fn path() -> PathBuf {
+        config_path()
+    }
+
+    /// Settings file contents, as written by [`Settings::save`].
+    pub fn render(&self) -> String {
         let mut text = format!(
             "fps_cap={}\nidle_fps={}\nbars={}\ncursor_scale={}\ncursor_style={}\nlock_on_start={}\n",
             self.fps_cap,
@@ -279,9 +297,54 @@ impl Settings {
         text.push_str(&format!("ui_scale={}\n", self.ui_scale));
         text.push_str(&format!("key_effect={}\n", self.key_effect));
         text.push_str(&format!("sound={}\n", self.sound));
+        text.push_str(&format!("sound_pack={}\n", self.sound_pack));
         text.push_str(&format!("terminal_external={}\n", self.terminal_external));
         text.push_str(&format!("terminal_bg={}\n", self.terminal_bg));
-        let _ = std::fs::write(path, text);
+        text
+    }
+
+    /// Applies one `key=value` pair from the command line.
+    ///
+    /// Returns `false` for unknown keys or invalid values so
+    /// `blackk-ui --set` can report them.
+    pub fn set_key(&mut self, key: &str, value: &str) -> bool {
+        let flag = matches!(value, "true" | "1" | "on" | "yes");
+        match key {
+            "fps_cap" => {
+                let Ok(v) = value.parse::<u32>() else {
+                    return false;
+                };
+                self.fps_cap = v.clamp(15, 240);
+            }
+            "idle_fps" => {
+                let Ok(v) = value.parse::<u32>() else {
+                    return false;
+                };
+                self.idle_fps = v.clamp(5, 60);
+            }
+            "sound" => self.sound = flag,
+            "sound_pack" => {
+                if !matches!(value, "合成" | "复古" | "柔和" | "自定义") {
+                    return false;
+                }
+                self.sound_pack = value.to_string();
+            }
+            "terminal_bg" => {
+                if !matches!(value, "默认" | "纯黑" | "磨砂" | "壁纸") {
+                    return false;
+                }
+                self.terminal_bg = value.to_string();
+            }
+            "terminal_external" => self.terminal_external = flag,
+            "lock_on_start" => self.lock_on_start = flag,
+            "keyboard" => self.keyboard = flag,
+            "ui_scale" => self.ui_scale = value.to_string(),
+            "accent" => self.accent = value.to_string(),
+            "dock" => self.dock = value.to_string(),
+            "pinned" => self.pinned = value.to_string(),
+            _ => return false,
+        }
+        true
     }
 
     /// Effective interface scale for the given framebuffer size.
@@ -391,6 +454,25 @@ impl Settings {
         match self.cursor_style.as_str() {
             "白色" => 1,
             "实心" => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn set_sound_pack_index(&mut self, index: u8) {
+        self.sound_pack = match index {
+            1 => "复古",
+            2 => "柔和",
+            3 => "自定义",
+            _ => "合成",
+        }
+        .to_string();
+    }
+
+    pub fn sound_pack_index(&self) -> u8 {
+        match self.sound_pack.as_str() {
+            "复古" => 1,
+            "柔和" => 2,
+            "自定义" => 3,
             _ => 0,
         }
     }

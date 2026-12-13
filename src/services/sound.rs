@@ -20,6 +20,30 @@ pub enum SoundKind {
     Toggle,
 }
 
+/// Selectable synthesis style for the generated samples.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SoundPack {
+    /// Default: sine blips with a light overtone.
+    Synth,
+    /// 8-bit square waves.
+    Retro,
+    /// Low, soft sine tones.
+    Soft,
+    /// Keep whatever WAV files are already in the cache directory.
+    Custom,
+}
+
+impl SoundPack {
+    pub fn from_settings(value: &str) -> Self {
+        match value {
+            "复古" => SoundPack::Retro,
+            "柔和" => SoundPack::Soft,
+            "自定义" => SoundPack::Custom,
+            _ => SoundPack::Synth,
+        }
+    }
+}
+
 pub struct Sound {
     enabled: bool,
     player: Option<String>,
@@ -28,12 +52,12 @@ pub struct Sound {
 }
 
 impl Sound {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(enabled: bool, pack: SoundPack) -> Self {
         let dir = sound_dir();
         let player = PlayerKind::detect();
         if let Some(player) = player {
             let _ = std::fs::create_dir_all(&dir);
-            player.write_samples(&dir);
+            player.write_samples(&dir, pack);
         }
         Self {
             enabled,
@@ -45,6 +69,18 @@ impl Sound {
 
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+    }
+
+    /// Regenerates the samples for another style; `Custom` leaves the cache
+    /// untouched so users can drop in their own WAV files.
+    pub fn set_pack(&mut self, pack: SoundPack) {
+        if pack == SoundPack::Custom {
+            return;
+        }
+        if let Some(player) = PlayerKind::detect() {
+            let _ = std::fs::create_dir_all(&self.dir);
+            player.write_samples(&self.dir, pack);
+        }
     }
 
     /// Plays one generated sample without blocking the render loop.
@@ -140,10 +176,23 @@ impl PlayerKind {
         None
     }
 
-    fn write_samples(self, dir: &std::path::Path) {
-        let _ = std::fs::write(dir.join("tick.wav"), wav(&render_tick()));
-        let _ = std::fs::write(dir.join("click.wav"), wav(&render_click()));
-        let _ = std::fs::write(dir.join("toggle.wav"), wav(&render_toggle()));
+    fn write_samples(self, dir: &std::path::Path, pack: SoundPack) {
+        let (tick, click, toggle) = match pack {
+            SoundPack::Retro => (
+                render_tick_retro(),
+                render_click_retro(),
+                render_toggle_retro(),
+            ),
+            SoundPack::Soft => (
+                render_tick_soft(),
+                render_click_soft(),
+                render_toggle_soft(),
+            ),
+            _ => (render_tick(), render_click(), render_toggle()),
+        };
+        let _ = std::fs::write(dir.join("tick.wav"), wav(&tick));
+        let _ = std::fs::write(dir.join("click.wav"), wav(&click));
+        let _ = std::fs::write(dir.join("toggle.wav"), wav(&toggle));
     }
 }
 
@@ -191,6 +240,84 @@ fn render_toggle() -> Vec<f32> {
         let envelope = (-local * 55.0).exp() * (-t * 12.0).exp();
         let tone = (t * std::f32::consts::TAU * frequency).sin();
         samples.push(tone * envelope * 0.28);
+    }
+    samples
+}
+
+/// 8-bit style square wave.
+fn square(t: f32, frequency: f32) -> f32 {
+    if (t * frequency).fract() < 0.5 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+fn render_tick_retro() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(900);
+    for index in 0..900 {
+        let t = index as f32 / RATE as f32;
+        let envelope = (-t * 230.0).exp();
+        let tone = square(t, 1560.0);
+        samples.push(tone * envelope * 0.22);
+    }
+    samples
+}
+
+fn render_click_retro() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(2000);
+    for index in 0..2000 {
+        let t = index as f32 / RATE as f32;
+        let envelope = (-t * 120.0).exp();
+        let tone = square(t, 880.0) * 0.8 + square(t, 440.0) * 0.2;
+        samples.push(tone * envelope * 0.2);
+    }
+    samples
+}
+
+fn render_toggle_retro() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(3200);
+    for index in 0..3200 {
+        let t = index as f32 / RATE as f32;
+        let frequency = if t < 0.04 { 620.0 } else { 1240.0 };
+        let local = if t < 0.04 { t } else { t - 0.04 };
+        let envelope = (-local * 80.0).exp() * (-t * 10.0).exp();
+        samples.push(square(t, frequency) * envelope * 0.18);
+    }
+    samples
+}
+
+fn render_tick_soft() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(1400);
+    for index in 0..1400 {
+        let t = index as f32 / RATE as f32;
+        let envelope = (-t * 150.0).exp();
+        let tone = (t * std::f32::consts::TAU * 1450.0).sin();
+        samples.push(tone * envelope * 0.2);
+    }
+    samples
+}
+
+fn render_click_soft() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(3200);
+    for index in 0..3200 {
+        let t = index as f32 / RATE as f32;
+        let envelope = (-t * 70.0).exp();
+        let tone = (t * std::f32::consts::TAU * 760.0).sin();
+        let overtone = (t * std::f32::consts::TAU * 1140.0).sin() * 0.2;
+        samples.push((tone + overtone) * envelope * 0.22);
+    }
+    samples
+}
+
+fn render_toggle_soft() -> Vec<f32> {
+    let mut samples = Vec::with_capacity(4400);
+    for index in 0..4400 {
+        let t = index as f32 / RATE as f32;
+        let frequency = if t < 0.05 { 560.0 } else { 840.0 };
+        let local = if t < 0.05 { t } else { t - 0.05 };
+        let envelope = (-local * 40.0).exp() * (-t * 8.0).exp();
+        samples.push((t * std::f32::consts::TAU * frequency).sin() * envelope * 0.2);
     }
     samples
 }

@@ -7,6 +7,12 @@ use crate::app::theme::THEME;
 /// Draws the panel frame and returns the inner content rect.
 pub fn panel(painter: &Painter, rect: Rect, title: &str) -> Rect {
     painter.rect_filled(rect, 0.0, THEME.panel);
+    // Hairline accent along the top edge adds depth without costing fills.
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 1.0)),
+        0.0,
+        THEME.accent.linear_multiply(0.22),
+    );
     painter.rect_stroke(rect, 0.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
 
     let tick = 8.0;

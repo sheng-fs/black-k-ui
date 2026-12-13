@@ -7,8 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Planned
+
+- Additional UI translations and fonts
+- More theme presets
+
+## [0.2.0] - 2026-12-13
+
 ### Added
 
+- Pinned applications no longer produce a second task button when their window
+  is open: the pinned icon shows a running indicator instead, and clicking it
+  focuses the existing window. Task buttons are icon-only, so window titles no
+  longer leak into the bar.
+- Sound styles: synthesised (default), retro 8-bit, soft, or `自定义` for WAV
+  files dropped into `~/.cache/blackk-ui/sfx`.
+- `blackk-ui --print-settings` and `blackk-ui --set key=value …` for headless
+  configuration, plus `--version` / `--help`.
+- `packaging/install.sh` and `packaging/uninstall.sh` for any systemd
+  distribution, and `packaging/build-tarball.sh` producing a binary tarball and
+  a source tarball under `dist/`.
+- Panel and status-bar chrome gained a subtle accent hairline for more depth.
 - Settings → Session: choose whether console applications run in the built-in
   shell or in an external terminal (`qterminal`, `xfce4-terminal`, `konsole`,
   `xterm`, `gnome-terminal`).
@@ -29,11 +48,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   dragged out of the start menu or off the status bar are added to the dock
   (dragging an app icon out of the dock removes it). The layout is persisted as
   `dock=` in `~/.config/blackk-ui/settings.conf`.
-
-### Planned
-
-- Additional UI translations and fonts
-- More theme presets
 
 ## [0.1.0] - 2026-12-13
 
@@ -86,5 +100,6 @@ Initial public release.
 - Child processes drop inherited capabilities before spawning (bubblewrap
   compatibility and least privilege).
 
-[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.1.0

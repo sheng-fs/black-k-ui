@@ -99,6 +99,24 @@ cargo build --release
 
 需要 Rust 1.85+（edition 2024）。
 
+### 从发布包安装
+
+```bash
+tar xzf blackk-ui-0.2.0-x86_64-linux.tar.gz
+cd blackk-ui-0.2.0-x86_64-linux
+sudo ./install.sh --user "$USER"
+```
+
+`install.sh` 支持 `--prefix DIR`、`--user NAME`、`--vt /dev/ttyN`、`--card /dev/dri/cardN` 和 `--no-service`；`./uninstall.sh` 会移除服务与二进制，但保留 `~/.config/blackk-ui` 里的个人设置。任何使用 systemd 的发行版都可以这样装。
+
+### 命令行设置
+
+```bash
+blackk-ui --version
+blackk-ui --print-settings
+blackk-ui --set fps_cap=120 terminal_bg=壁纸 sound_pack=复古
+```
+
 ### 安装为桌面服务
 
 ```bash

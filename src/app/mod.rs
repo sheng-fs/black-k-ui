@@ -28,7 +28,7 @@ use crate::services::input::{Input, InputEvent};
 use crate::services::location::Location;
 use crate::services::netmon::NetMon;
 use crate::services::settings::{BarEdge, Settings};
-use crate::services::sound::{Sound, SoundKind};
+use crate::services::sound::{Sound, SoundKind, SoundPack};
 use crate::services::telemetry::Telemetry;
 use crate::services::threats::ThreatFeed;
 use crate::services::wayland::{Wayland, WindowInfo, WindowLayout, WlInput};
@@ -78,6 +78,8 @@ enum SettingAction {
     /// Keyboard press animation index: 0 standard, 1 pulse, 2 sweep, 3 off.
     KeyEffect(u8),
     Sound(bool),
+    /// Sound style: 0 synth, 1 retro, 2 soft, 3 custom files.
+    SoundPack(u8),
     /// Interface scale: 0 auto, 1..=4 fixed percentages.
     UiScale(u8),
     /// Run console applications in an external terminal.
@@ -619,7 +621,10 @@ impl Hud {
             power_anchor: Rect::NOTHING,
             power_rect: Rect::NOTHING,
             power_hits: Vec::new(),
-            sound: Sound::new(settings.sound),
+            sound: Sound::new(
+                settings.sound,
+                SoundPack::from_settings(&settings.sound_pack),
+            ),
             threats: ThreatFeed::start(),
             keyboard_hits: Vec::new(),
             key_flash: Vec::new(),
@@ -2479,7 +2484,7 @@ impl Hud {
                     if over_dock {
                         self.add_to_dock(index);
                     }
-                } else {
+                } else if !self.focus_running_app(index) {
                     self.launch_app(index);
                 }
             }
@@ -2503,7 +2508,9 @@ impl Hud {
         match item {
             DockItem::App(name) => {
                 if let Some(index) = self.apps.iter().position(|app| app.name == name) {
-                    self.launch_app(index);
+                    if !self.focus_running_app(index) {
+                        self.launch_app(index);
+                    }
                 } else {
                     self.notify(tr("应用不存在", "APP MISSING"), &name, THEME.accent_dim);
                 }
@@ -2530,6 +2537,22 @@ impl Hud {
                     );
                 }
             }
+        }
+    }
+
+    /// Focuses an existing window of `index`; `false` when the app is closed.
+    fn focus_running_app(&mut self, index: usize) -> bool {
+        let id = self
+            .window_apps
+            .iter()
+            .find(|(_, app)| **app == index)
+            .map(|(id, _)| *id);
+        match id {
+            Some(id) => {
+                self.activate_task(id);
+                true
+            }
+            None => false,
         }
     }
 
@@ -3142,8 +3165,36 @@ impl Hud {
                         ),
                     ],
                 );
+                self.setting_row(
+                    painter,
+                    content,
+                    3,
+                    tr("音效风格", "SOUND STYLE"),
+                    &[
+                        (
+                            tr("合成", "SYNTH"),
+                            self.settings.sound_pack_index() == 0,
+                            SettingAction::SoundPack(0),
+                        ),
+                        (
+                            tr("复古", "RETRO"),
+                            self.settings.sound_pack_index() == 1,
+                            SettingAction::SoundPack(1),
+                        ),
+                        (
+                            tr("柔和", "SOFT"),
+                            self.settings.sound_pack_index() == 2,
+                            SettingAction::SoundPack(2),
+                        ),
+                        (
+                            tr("自定义", "CUSTOM"),
+                            self.settings.sound_pack_index() == 3,
+                            SettingAction::SoundPack(3),
+                        ),
+                    ],
+                );
                 let button = Rect::from_min_size(
-                    pos2(content.min.x, content.min.y + 132.0),
+                    pos2(content.min.x, content.min.y + 172.0),
                     vec2(150.0, 30.0),
                 );
                 let hovered = self.cursor.is_some_and(|cursor| button.contains(cursor));
@@ -3171,7 +3222,7 @@ impl Hud {
                 );
                 self.settings_hits.push((SettingAction::LockNow, button));
                 painter.text(
-                    pos2(content.min.x, content.min.y + 176.0),
+                    pos2(content.min.x, content.min.y + 212.0),
                     Align2::LEFT_TOP,
                     tr(
                         "锁定后需要输入当前用户密码（PAM）解锁。",
@@ -5609,6 +5660,11 @@ impl Hud {
             }
             SettingAction::TerminalExternal(on) => self.settings.terminal_external = on,
             SettingAction::TerminalBg(index) => self.settings.set_terminal_bg_index(index),
+            SettingAction::SoundPack(index) => {
+                self.settings.set_sound_pack_index(index);
+                self.sound
+                    .set_pack(SoundPack::from_settings(&self.settings.sound_pack));
+            }
         }
         self.settings.save();
     }
@@ -6374,6 +6430,11 @@ fn draw_statusbar_h(
 ) -> StatusBarHits {
     let mut hits = StatusBarHits::default();
     painter.rect_filled(rect, 9.0, Color32::BLACK);
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 1.0)),
+        0.0,
+        THEME.accent.linear_multiply(0.3),
+    );
     painter.rect_stroke(
         rect,
         9.0,
@@ -6429,6 +6490,7 @@ fn draw_statusbar_h(
     // Pinned launchers chosen in the settings panel (up to eight).
     let pin_size = cell - 2.0;
     let pin_limit = rect.max.x - 330.0;
+    let running: HashSet<usize> = window_apps.values().copied().collect();
     for &index in pinned.iter().take(8) {
         if x + pin_size > pin_limit {
             break;
@@ -6441,6 +6503,18 @@ fn draw_statusbar_h(
             painter.rect_filled(icon.expand(1.0), 3.0, THEME.panel_alt);
         }
         draw_app_icon(painter, icon, index, apps, icons);
+        // A running instance is shown by a bar under the pinned icon instead
+        // of a second task button.
+        if running.contains(&index) {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(icon.min.x + 3.0, icon.max.y + 1.0),
+                    pos2(icon.max.x - 3.0, icon.max.y + 2.5),
+                ),
+                0.0,
+                THEME.accent,
+            );
+        }
         hits.pinned.push((index, icon));
         x = icon.max.x + 4.0;
     }
@@ -6457,25 +6531,29 @@ fn draw_statusbar_h(
         if x + 76.0 > right_limit {
             break;
         }
+        // Pinned applications are already represented by their launcher icon.
+        if let Some(index) = window_apps.get(&info.id)
+            && pinned.contains(index)
+        {
+            continue;
+        }
         let minimized = states.get(&info.id).is_some_and(|state| state.minimized);
         let mapped = window_apps
             .get(&info.id)
             .copied()
             .filter(|index| icons.get(*index).is_some_and(|icon| icon.is_some()));
-        let (label, width) = match mapped.and_then(|index| apps.get(index)) {
-            Some(app) => {
-                let label = clamp_text(&app.name, 16);
-                let width = (label.chars().count() as f32 * 5.4 + 34.0).clamp(86.0, 160.0);
-                (label, width)
-            }
+        // Icon-only buttons keep the bar tidy; unmapped windows fall back to a
+        // short slice of their title.
+        let (label, width) = match mapped {
+            Some(_) => (String::new(), 24.0),
             None => {
                 let title = if info.title.is_empty() {
                     "WINDOW"
                 } else {
                     &info.title
                 };
-                let label = clamp_text(title, 16);
-                let width = (label.chars().count() as f32 * 5.4 + 14.0).clamp(72.0, 150.0);
+                let label = clamp_text(title, 10).to_string();
+                let width = (label.chars().count() as f32 * 5.4 + 14.0).clamp(56.0, 110.0);
                 (label, width)
             }
         };
@@ -6502,18 +6580,8 @@ fn draw_statusbar_h(
             Some(index) => {
                 // Keep the icon square inside the 18px task button.
                 let side = button.height() - 4.0;
-                let icon = Rect::from_min_size(
-                    pos2(button.min.x + 3.0, button.center().y - side * 0.5),
-                    vec2(side, side),
-                );
+                let icon = Rect::from_center_size(button.center(), vec2(side, side));
                 draw_app_icon(painter, icon, index, apps, icons);
-                painter.text(
-                    pos2(icon.max.x + 4.0, button.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::monospace(8.0),
-                    text_color,
-                );
             }
             None => {
                 painter.text(
@@ -6666,6 +6734,11 @@ fn draw_statusbar_v(
 ) -> StatusBarHits {
     let mut hits = StatusBarHits::default();
     painter.rect_filled(rect, 9.0, Color32::BLACK);
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 1.0)),
+        0.0,
+        THEME.accent.linear_multiply(0.3),
+    );
     painter.rect_stroke(
         rect,
         9.0,
@@ -6720,6 +6793,7 @@ fn draw_statusbar_v(
     y += 6.0;
 
     // Pinned launchers.
+    let running: HashSet<usize> = window_apps.values().copied().collect();
     for &index in pinned.iter().take(8) {
         if y + cell > bottom_top {
             break;
@@ -6732,6 +6806,16 @@ fn draw_statusbar_v(
             painter.rect_filled(icon, 3.0, THEME.panel_alt);
         }
         draw_app_icon(painter, icon, index, apps, icons);
+        if running.contains(&index) {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(icon.min.x + 3.0, icon.max.y + 1.0),
+                    pos2(icon.max.x - 3.0, icon.max.y + 2.0),
+                ),
+                0.0,
+                THEME.accent,
+            );
+        }
         hits.pinned.push((index, icon));
         y += cell + 3.0;
     }
@@ -6748,6 +6832,11 @@ fn draw_statusbar_v(
     for info in windows.iter().take(8) {
         if y + cell > bottom_top {
             break;
+        }
+        if let Some(index) = window_apps.get(&info.id)
+            && pinned.contains(index)
+        {
+            continue;
         }
         let minimized = states.get(&info.id).is_some_and(|state| state.minimized);
         let mapped = window_apps

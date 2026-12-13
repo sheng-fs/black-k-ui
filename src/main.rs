@@ -11,6 +11,7 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use crate::app::Hud;
 use crate::services::display::legacy::KmsDisplay;
 use crate::services::session::{Logind, SessionEvent};
+use crate::services::settings::Settings;
 use crate::services::vt::{VtController, VtGuard};
 use crate::ui::render::SoftwareRenderer;
 
@@ -19,6 +20,72 @@ mod core;
 mod modules;
 mod services;
 mod ui;
+
+const CLI_HELP: &str = "\
+BLACK//K UI — full-screen sci-fi HUD desktop for Linux
+
+Usage:
+  blackk-ui [options]
+
+Run:
+  --card <path>      DRM device, default /dev/dri/card0
+  --vt <path>        virtual terminal to take over, default /dev/tty1
+  --no-vt            do not switch to KD_GRAPHICS (debugging)
+  --seconds <n>      exit after n seconds (smoke test)
+
+Configuration:
+  --print-settings   print the settings file path and contents
+  --set key=value    update one or more settings and exit
+                     keys: fps_cap idle_fps sound sound_pack terminal_bg
+                           terminal_external lock_on_start keyboard ui_scale
+                           accent dock pinned
+  --version, -V      print the version
+  --help, -h         print this help
+";
+
+/// Handles the command-line helpers; returns the process exit code.
+fn handle_cli() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|arg| arg == flag);
+    if has("--version") || has("-V") {
+        println!("blackk-ui {}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
+    if has("--help") || has("-h") {
+        print!("{CLI_HELP}");
+        return Some(0);
+    }
+    if has("--print-settings") {
+        println!("{}", Settings::path().display());
+        print!("{}", Settings::load().render());
+        return Some(0);
+    }
+    if let Some(index) = args.iter().position(|arg| arg == "--set") {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut rest = args[index + 1..].iter();
+        while let Some(item) = rest.next() {
+            if let Some((key, value)) = item.split_once('=') {
+                pairs.push((key.to_string(), value.to_string()));
+            } else if let Some(value) = rest.next() {
+                pairs.push((item.clone(), value.clone()));
+            } else {
+                eprintln!("--set expects key=value");
+                return Some(2);
+            }
+        }
+        let mut settings = Settings::load();
+        for (key, value) in &pairs {
+            if !settings.set_key(key, value) {
+                eprintln!("unknown or invalid setting: {key}={value}");
+                return Some(2);
+            }
+        }
+        settings.save();
+        println!("{}", Settings::path().display());
+        return Some(0);
+    }
+    None
+}
 
 struct Args {
     card: String,
@@ -54,6 +121,9 @@ fn parse_args() -> Args {
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = handle_cli() {
+        std::process::exit(code);
+    }
     let args = parse_args();
 
     // Silence the kernel console before driving KMS; restored by Drop.
