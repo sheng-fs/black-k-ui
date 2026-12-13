@@ -12,6 +12,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Additional UI translations and fonts
 - More theme presets
 
+## [0.2.1] - 2026-12-13
+
+### Added
+
+- Wallpaper picker: Appearance → `+ 添加壁纸` opens an in-HUD file browser
+  (folders and images, wheel scrolling, ESC to close) that applies any image on
+  the filesystem with one click.
+- Wallpapers now accept PNG, JPG/JPEG, WEBP, BMP and GIF instead of PNG only;
+  oversized photos are downscaled to 2560×1600 before upload.
+- The wallpaper strip also scans `~/Downloads` and `~/Desktop` (and the
+  localized `图片` / `下载` / `桌面` names), and always keeps the active image in
+  the grid so it renders as selected.
+- Unreadable wallpapers raise a notification instead of silently doing nothing.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added
@@ -100,6 +114,7 @@ Initial public release.
 - Child processes drop inherited capabilities before spawning (bubblewrap
   compatibility and least privilege).
 
-[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.1
 [0.2.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.1.0

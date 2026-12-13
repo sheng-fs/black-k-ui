@@ -3,7 +3,7 @@ pub mod i18n;
 pub mod theme;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -21,7 +21,8 @@ use crate::modules::system::{draw_cpu, draw_memory, draw_sysinfo, draw_tasks};
 use crate::modules::terminal::Terminal;
 use crate::modules::threatmap::{MapHits, draw_threat_map};
 use crate::services::apps::{
-    AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, load_icon, spawn_in_terminal,
+    AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, is_wallpaper_image,
+    load_icon, load_wallpaper, spawn_in_terminal,
 };
 use crate::services::auth;
 use crate::services::input::{Input, InputEvent};
@@ -74,6 +75,8 @@ enum SettingAction {
     Accent(usize),
     Wallpaper(usize),
     WallpaperNone,
+    /// Opens the wallpaper file picker.
+    WallpaperPick,
     Keyboard(bool),
     /// Keyboard press animation index: 0 standard, 1 pulse, 2 sweep, 3 off.
     KeyEffect(u8),
@@ -349,6 +352,95 @@ struct Notification {
     tone: Color32,
 }
 
+/// A directory to descend into or an image that can be applied.
+#[derive(Clone)]
+struct PickerRow {
+    label: String,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+/// Modal wallpaper browser rooted at the home directory.
+struct WallpaperPicker {
+    dir: PathBuf,
+    rows: Vec<PickerRow>,
+    scroll: usize,
+    /// Visible rows, recomputed while drawing so the wheel can clamp.
+    rows_visible: usize,
+    rect: Rect,
+    list_rect: Rect,
+    hits: Vec<(usize, Rect)>,
+    close: Rect,
+}
+
+/// Lists the subdirectories and supported images of `dir`.
+fn read_picker_rows(dir: &Path) -> Vec<PickerRow> {
+    let mut dirs: Vec<PickerRow> = Vec::new();
+    let mut images: Vec<PickerRow> = Vec::new();
+    if let Some(parent) = dir.parent() {
+        dirs.push(PickerRow {
+            label: String::from(".."),
+            path: parent.to_path_buf(),
+            is_dir: true,
+        });
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(meta) if meta.is_dir() => dirs.push(PickerRow {
+                    label: name,
+                    path,
+                    is_dir: true,
+                }),
+                Ok(meta) if meta.is_file() && is_wallpaper_image(&path) => images.push(PickerRow {
+                    label: name,
+                    path,
+                    is_dir: false,
+                }),
+                _ => {}
+            }
+        }
+    }
+    // Keep `..` on top, then sort both groups alphabetically.
+    let mut up: Vec<PickerRow> = dirs
+        .iter()
+        .filter(|row| row.label == "..")
+        .cloned()
+        .collect();
+    dirs.retain(|row| row.label != "..");
+    dirs.sort_by(|a, b| a.label.cmp(&b.label));
+    images.sort_by(|a, b| a.label.cmp(&b.label));
+    up.append(&mut dirs);
+    up.append(&mut images);
+    up
+}
+
+impl WallpaperPicker {
+    fn new(dir: PathBuf) -> Self {
+        Self {
+            rows: read_picker_rows(&dir),
+            dir,
+            scroll: 0,
+            rows_visible: 8,
+            rect: Rect::NOTHING,
+            list_rect: Rect::NOTHING,
+            hits: Vec::new(),
+            close: Rect::NOTHING,
+        }
+    }
+
+    fn enter(&mut self, dir: PathBuf) {
+        self.rows = read_picker_rows(&dir);
+        self.dir = dir;
+        self.scroll = 0;
+    }
+}
+
 pub struct Hud {
     last_time: f32,
     fps: f32,
@@ -489,6 +581,8 @@ pub struct Hud {
     wallpaper: Option<TextureHandle>,
     wallpaper_path: Option<String>,
     wallpapers: Vec<PathBuf>,
+    /// Modal wallpaper browser opened from Settings → Appearance.
+    wallpaper_picker: Option<WallpaperPicker>,
     lock: LockScreen,
     lock_field: Rect,
     lock_unlock: Rect,
@@ -655,6 +749,7 @@ impl Hud {
             wallpaper: None,
             wallpaper_path,
             wallpapers: Vec::new(),
+            wallpaper_picker: None,
             lock_field: Rect::NOTHING,
             lock_unlock: Rect::NOTHING,
             lock_since: -10.0,
@@ -668,26 +763,30 @@ impl Hud {
         hud
     }
 
-    /// Lists up to six PNG wallpapers from `~/Pictures`.
+    /// Lists up to six images from the usual picture folders.
     fn refresh_wallpapers(&mut self) {
+        let home = home_dir();
         let mut found: Vec<PathBuf> = Vec::new();
-        let pictures = home_dir().join("Pictures");
-        if let Ok(entries) = std::fs::read_dir(&pictures) {
+        for folder in ["Pictures", "图片", "Downloads", "下载", "Desktop", "桌面"] {
+            let Ok(entries) = std::fs::read_dir(home.join(folder)) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
-                let is_png = path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
-                if is_png {
+                if path.is_file() && is_wallpaper_image(&path) && !found.contains(&path) {
                     found.push(path);
                 }
             }
         }
         found.sort();
+        found.truncate(5);
+        // Keep the active wallpaper in the grid so it renders as selected even
+        // when it lives elsewhere.
+        if let Some(active) = self.settings.wallpaper.as_ref().map(PathBuf::from)
+            && !found.contains(&active)
+        {
+            found.insert(0, active);
+        }
         found.truncate(6);
         self.wallpapers = found;
     }
@@ -700,13 +799,35 @@ impl Hud {
         let Some(path) = self.wallpaper_path.clone() else {
             return;
         };
-        let Some((width, height, pixels)) = load_icon(std::path::Path::new(&path)) else {
-            // Unreadable or not a PNG: drop it so we do not retry every frame.
+        let Some((width, height, pixels)) = load_wallpaper(Path::new(&path)) else {
+            // Unreadable or unsupported: drop it so we do not retry every frame.
             self.wallpaper_path = None;
+            self.notify(tr("壁纸加载失败", "WALLPAPER FAILED"), &path, THEME.danger);
             return;
         };
         let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
         self.wallpaper = Some(ctx.load_texture("wallpaper", image, egui::TextureOptions::LINEAR));
+    }
+
+    /// Validates a wallpaper chosen in the picker, applies it and persists it.
+    fn apply_wallpaper(&mut self, path: PathBuf) {
+        if load_wallpaper(&path).is_none() {
+            let name = path.to_string_lossy().to_string();
+            self.notify(tr("无法读取图片", "CANNOT READ IMAGE"), &name, THEME.danger);
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path = path.to_string_lossy().to_string();
+        self.settings.wallpaper = Some(path.clone());
+        self.wallpaper_path = Some(path);
+        self.wallpaper = None;
+        self.wallpaper_picker = None;
+        self.settings.save();
+        self.refresh_wallpapers();
+        self.notify(tr("壁纸已应用", "WALLPAPER APPLIED"), &name, THEME.accent);
     }
 
     fn refresh_files(&mut self) {
@@ -847,6 +968,12 @@ impl Hud {
                                 28 => self.submit_wifi(),
                                 _ => {}
                             }
+                        }
+                        continue;
+                    }
+                    if self.wallpaper_picker.is_some() {
+                        if pressed && code == 1 {
+                            self.wallpaper_picker = None;
                         }
                         continue;
                     }
@@ -1049,6 +1176,16 @@ impl Hud {
                     }
                 }
                 InputEvent::Wheel { delta } => {
+                    // The wallpaper picker is the topmost surface while open.
+                    if let Some(picker) = self.wallpaper_picker.as_mut()
+                        && let Some(cursor) = self.cursor
+                        && picker.rect.contains(cursor)
+                    {
+                        let max = picker.rows.len().saturating_sub(picker.rows_visible);
+                        let next = picker.scroll as i64 - delta as i64;
+                        picker.scroll = next.clamp(0, max as i64) as usize;
+                        continue;
+                    }
                     // Overlays own the whole screen while they are open.
                     if self.map_open || self.power_open {
                         continue;
@@ -1515,6 +1652,7 @@ impl Hud {
         self.draw_start_menu(painter, w, h, menu_bottom, menu_left);
         self.draw_context_menu(painter);
         self.draw_settings(painter, w, h);
+        self.draw_wallpaper_picker(painter, w, h);
         self.draw_tray(painter, window_area);
         self.draw_wifi_panel(painter, window_area, time);
         self.draw_notif_panel(painter, window_area);
@@ -1739,6 +1877,35 @@ impl Hud {
 
     /// Returns true when the click was consumed by HUD chrome.
     fn handle_hud_click(&mut self, cursor: Pos2) -> bool {
+        // The wallpaper picker is modal and floats above the settings window.
+        if self.wallpaper_picker.is_some() {
+            if let Some(mut picker) = self.wallpaper_picker.take() {
+                if picker.close.contains(cursor) || !picker.rect.contains(cursor) {
+                    return true;
+                }
+                let hit = picker
+                    .hits
+                    .iter()
+                    .find(|(_, rect)| rect.contains(cursor))
+                    .and_then(|(index, _)| {
+                        picker
+                            .rows
+                            .get(*index)
+                            .map(|row| (row.path.clone(), row.is_dir))
+                    });
+                if let Some((path, is_dir)) = hit {
+                    if is_dir {
+                        picker.enter(path);
+                        self.wallpaper_picker = Some(picker);
+                    } else {
+                        self.apply_wallpaper(path);
+                    }
+                } else {
+                    self.wallpaper_picker = Some(picker);
+                }
+            }
+            return true;
+        }
         // The task manager is modal: it swallows every click while open.
         if self.tm_open {
             if self.tm_close.contains(cursor) {
@@ -2899,6 +3066,207 @@ impl Hud {
         }
     }
 
+    /// Modal browser for picking any supported image as the wallpaper.
+    fn draw_wallpaper_picker(&mut self, painter: &Painter, w: f32, h: f32) {
+        let Some(mut picker) = self.wallpaper_picker.take() else {
+            return;
+        };
+        let width = (w * 0.52).clamp(500.0, 660.0);
+        let height = (h * 0.62).clamp(340.0, 460.0);
+        let rect = Rect::from_center_size(pos2(w * 0.5, h * 0.5), vec2(width, height));
+        picker.rect = rect;
+
+        painter.rect_filled(
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(w, h)),
+            0.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+        );
+        painter.rect_filled(
+            rect.translate(vec2(5.0, 6.0)),
+            8.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+        );
+        painter.rect_filled(rect, 8.0, Color32::from_rgb(3, 9, 7));
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(1.0, THEME.accent),
+            StrokeKind::Inside,
+        );
+        painter.rect_stroke(
+            rect.shrink(2.0),
+            7.0,
+            Stroke::new(1.0, THEME.line),
+            StrokeKind::Inside,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 1.0)),
+            0.0,
+            THEME.accent.linear_multiply(0.5),
+        );
+
+        painter.text(
+            pos2(rect.min.x + 18.0, rect.min.y + 19.0),
+            Align2::LEFT_CENTER,
+            tr("选择壁纸", "SELECT WALLPAPER"),
+            FontId::monospace(11.0),
+            THEME.accent,
+        );
+        painter.text(
+            pos2(rect.min.x + 150.0, rect.min.y + 19.0),
+            Align2::LEFT_CENTER,
+            "// FILE SYSTEM",
+            FontId::monospace(8.5),
+            THEME.muted,
+        );
+
+        let close =
+            Rect::from_center_size(pos2(rect.max.x - 22.0, rect.min.y + 19.0), vec2(16.0, 16.0));
+        picker.close = close;
+        if self.cursor.is_some_and(|cursor| close.contains(cursor)) {
+            painter.rect_filled(close, 3.0, THEME.panel_alt);
+        }
+        let cross = close.shrink(4.0);
+        let stroke = Stroke::new(1.5, THEME.accent);
+        painter.line_segment([cross.left_top(), cross.right_bottom()], stroke);
+        painter.line_segment([cross.right_top(), cross.left_bottom()], stroke);
+
+        painter.text(
+            pos2(rect.min.x + 18.0, rect.min.y + 38.0),
+            Align2::LEFT_TOP,
+            clamp_text(
+                &picker.dir.to_string_lossy(),
+                ((rect.width() / 5.2) as usize).max(24),
+            ),
+            FontId::monospace(8.5),
+            THEME.cyan,
+        );
+        painter.line_segment(
+            [
+                pos2(rect.min.x + 12.0, rect.min.y + 56.0),
+                pos2(rect.max.x - 12.0, rect.min.y + 56.0),
+            ],
+            Stroke::new(1.0, THEME.line_soft),
+        );
+
+        let list = Rect::from_min_max(
+            pos2(rect.min.x + 12.0, rect.min.y + 62.0),
+            pos2(rect.max.x - 12.0, rect.max.y - 34.0),
+        );
+        picker.list_rect = list;
+        let row_h = 26.0;
+        picker.rows_visible = ((list.height() / row_h).floor() as usize).max(1);
+        let max = picker.rows.len().saturating_sub(picker.rows_visible);
+        picker.scroll = picker.scroll.min(max);
+        picker.hits.clear();
+
+        if picker.rows.is_empty() {
+            painter.text(
+                list.center(),
+                Align2::CENTER_CENTER,
+                tr("这个文件夹里没有图片", "NO IMAGES IN THIS FOLDER"),
+                FontId::monospace(9.0),
+                THEME.muted,
+            );
+        }
+
+        for (index, row) in picker
+            .rows
+            .iter()
+            .enumerate()
+            .skip(picker.scroll)
+            .take(picker.rows_visible)
+        {
+            let cell = Rect::from_min_size(
+                pos2(
+                    list.min.x,
+                    list.min.y + (index - picker.scroll) as f32 * row_h,
+                ),
+                vec2(list.width() - 6.0, row_h - 2.0),
+            );
+            let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
+            if hovered {
+                painter.rect_filled(cell, 3.0, THEME.panel_alt);
+            }
+            let active = !row.is_dir
+                && self.wallpaper_path.as_deref() == Some(row.path.to_string_lossy().as_ref());
+            if active {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(cell.min.x, cell.min.y + 3.0),
+                        pos2(cell.min.x + 2.0, cell.max.y - 3.0),
+                    ),
+                    0.0,
+                    THEME.accent,
+                );
+            }
+            painter.text(
+                pos2(cell.min.x + 8.0, cell.center().y),
+                Align2::LEFT_CENTER,
+                if row.is_dir { "DIR" } else { "IMG" },
+                FontId::monospace(7.5),
+                if row.is_dir {
+                    THEME.cyan
+                } else if active {
+                    THEME.accent
+                } else {
+                    THEME.accent_dim
+                },
+            );
+            painter.text(
+                pos2(cell.min.x + 40.0, cell.center().y),
+                Align2::LEFT_CENTER,
+                clamp_text(&row.label, ((cell.width() / 5.2) as usize).max(12)),
+                FontId::monospace(9.5),
+                if active {
+                    THEME.accent
+                } else if row.is_dir {
+                    THEME.text
+                } else {
+                    THEME.muted
+                },
+            );
+            if active {
+                painter.text(
+                    pos2(cell.max.x - 6.0, cell.center().y),
+                    Align2::RIGHT_CENTER,
+                    tr("当前", "ACTIVE"),
+                    FontId::monospace(8.0),
+                    THEME.accent,
+                );
+            }
+            picker.hits.push((index, cell));
+        }
+
+        if picker.rows.len() > picker.rows_visible {
+            let track = Rect::from_min_max(
+                pos2(list.max.x - 2.0, list.min.y),
+                pos2(list.max.x, list.max.y),
+            );
+            painter.rect_filled(track, 1.0, THEME.line_soft);
+            let span = (picker.rows_visible as f32 / picker.rows.len() as f32).clamp(0.08, 1.0);
+            let offset = (picker.scroll as f32 / picker.rows.len() as f32).clamp(0.0, 1.0 - span);
+            let thumb = Rect::from_min_size(
+                pos2(track.min.x, track.min.y + track.height() * offset),
+                vec2(track.width(), (track.height() * span).max(10.0)),
+            );
+            painter.rect_filled(thumb, 1.0, THEME.accent_dim);
+        }
+
+        painter.text(
+            pos2(rect.min.x + 18.0, rect.max.y - 18.0),
+            Align2::LEFT_CENTER,
+            tr(
+                "点击图片立即应用 · ESC 关闭",
+                "CLICK AN IMAGE TO APPLY · ESC CLOSES",
+            ),
+            FontId::monospace(8.0),
+            THEME.muted,
+        );
+
+        self.wallpaper_picker = Some(picker);
+    }
+
     /// KDE-style settings window: category nav on the left, option rows on
     /// the right. Every change is applied live and persisted to disk.
     fn draw_settings(&mut self, painter: &Painter, w: f32, h: f32) {
@@ -3272,7 +3640,8 @@ impl Hud {
                         .push((SettingAction::Accent(index), cell));
                 }
 
-                // Wallpaper: `无` plus the PNGs found in ~/Pictures.
+                // Wallpaper: `无`, the images found on disk, and an explicit
+                // picker tile for anything else.
                 painter.text(
                     pos2(content.min.x, content.min.y + 42.0),
                     Align2::LEFT_TOP,
@@ -3280,13 +3649,20 @@ impl Hud {
                     FontId::monospace(10.0),
                     THEME.text,
                 );
+                painter.text(
+                    pos2(content.max.x, content.min.y + 44.0),
+                    Align2::RIGHT_TOP,
+                    "PNG · JPG · WEBP · BMP · GIF",
+                    FontId::monospace(7.5),
+                    THEME.muted,
+                );
                 let options = self.wallpapers.clone();
                 let current = self.wallpaper_path.clone();
                 let button = vec2(92.0, 24.0);
                 let grid_x = content.min.x + 66.0;
                 let grid_top = content.min.y + 36.0;
                 let per_row = 3usize;
-                let total = options.len() + 1;
+                let total = options.len() + 2;
                 for index in 0..total {
                     let cell = Rect::from_min_size(
                         pos2(
@@ -3295,22 +3671,31 @@ impl Hud {
                         ),
                         button,
                     );
-                    let (label, selected, action) = if index == 0 {
+                    let (label, selected, action, adding) = if index == 0 {
                         (
                             String::from(tr("无", "NONE")),
                             current.is_none(),
                             SettingAction::WallpaperNone,
+                            false,
+                        )
+                    } else if index > options.len() {
+                        (
+                            String::from(tr("+ 添加壁纸", "+ ADD")),
+                            false,
+                            SettingAction::WallpaperPick,
+                            true,
                         )
                     } else {
                         let path = &options[index - 1];
                         let name = path
-                            .file_name()
+                            .file_stem()
                             .and_then(|name| name.to_str())
-                            .unwrap_or("png");
+                            .unwrap_or("image");
                         (
                             clamp_text(name, 10),
                             current.as_deref() == Some(path.to_string_lossy().as_ref()),
                             SettingAction::Wallpaper(index - 1),
+                            false,
                         )
                     };
                     let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
@@ -3328,7 +3713,14 @@ impl Hud {
                     painter.rect_stroke(
                         cell,
                         4.0,
-                        Stroke::new(1.0, if selected { THEME.accent } else { THEME.line }),
+                        Stroke::new(
+                            1.0,
+                            if selected || adding {
+                                THEME.accent
+                            } else {
+                                THEME.line
+                            },
+                        ),
                         StrokeKind::Inside,
                     );
                     painter.text(
@@ -3336,7 +3728,11 @@ impl Hud {
                         Align2::CENTER_CENTER,
                         label,
                         FontId::monospace(8.5),
-                        if selected { THEME.accent } else { THEME.text },
+                        if selected || adding {
+                            THEME.accent
+                        } else {
+                            THEME.text
+                        },
                     );
                     self.settings_hits.push((action, cell));
                 }
@@ -5633,6 +6029,10 @@ impl Hud {
                 self.settings.wallpaper = None;
                 self.wallpaper_path = None;
                 self.wallpaper = None;
+                self.wallpaper_picker = None;
+            }
+            SettingAction::WallpaperPick => {
+                self.wallpaper_picker = Some(WallpaperPicker::new(home_dir()));
             }
             SettingAction::Keyboard(on) => {
                 self.settings.keyboard = on;
@@ -5686,6 +6086,15 @@ impl Hud {
             .is_some_and(|drag| (cursor - drag.start).length() > 8.0)
         {
             return CursorKind::Move;
+        }
+        if let Some(picker) = self.wallpaper_picker.as_ref() {
+            let over = picker.close.contains(cursor)
+                || picker.hits.iter().any(|(_, rect)| rect.contains(cursor));
+            return if over {
+                CursorKind::Hand
+            } else {
+                CursorKind::Arrow
+            };
         }
         if self.tm_open {
             let over = self.tm_close.contains(cursor)

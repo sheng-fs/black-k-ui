@@ -68,7 +68,7 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | Threat map | Click the globe for a Robinson-projection world map with meteor-style DDoS attacks; falls back to simulated data offline |
 | Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs. Console apps (`Terminal=true`) launched from the menu run in this shell |
 | X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close |
-| Settings | Up to 240 FPS, status-bar layout, lock screen, terminal background & external-terminal switch, accent colour, wallpaper, cursor, key effects, sound, UI scale |
+| Settings | Up to 240 FPS, status-bar layout, lock screen, terminal background & external-terminal switch, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), cursor, key effects, sound, UI scale |
 | Lock screen | PAM-based system password, optional lock on startup |
 | i18n | UI follows the system locale (`zh*` → Chinese, otherwise English) |
 

@@ -65,7 +65,7 @@
 | Mapa de amenazas | Clic en el globo → mapa Robinson con ataques DDoS tipo meteoro; modo simulado sin red |
 | Terminal | PTY real + `vte`, compatible con `fastfetch`, `htop` y programas ANSI. Las apps de consola (`Terminal=true`) se ejecutan en este shell |
 | Apps X11 | Compositor integrado + Xwayland + openbox; arrastrar, redimensionar, minimizar / maximizar / cerrar |
-| Ajustes | Hasta 240 FPS, barras, bloqueo, fondo de terminal y terminal externa, color de acento, fondo, cursor, efectos de teclas, sonido, escala de UI |
+| Ajustes | Hasta 240 FPS, barras, bloqueo, fondo de terminal y terminal externa, color de acento, fondo (botón añadir; PNG/JPG/WEBP/BMP/GIF), cursor, efectos de teclas, sonido, escala de UI |
 | Bloqueo | Contraseña del sistema vía PAM, bloqueo automático al inicio opcional |
 | i18n | La UI sigue el locale del sistema (`zh*` → chino, resto inglés) |
 

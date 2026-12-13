@@ -889,3 +889,35 @@ pub fn load_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     }
     Some((width, height, rgba))
 }
+
+/// Image formats accepted as wallpapers.
+const WALLPAPER_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
+
+/// True when the path looks like a wallpaper the HUD can decode.
+pub fn is_wallpaper_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            WALLPAPER_EXTS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+/// Decodes a wallpaper in any supported format, downscaling huge photos so the
+/// texture stays within a sane memory budget.
+pub fn load_wallpaper(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    let decoded = if decoded.width() > 2560 || decoded.height() > 1600 {
+        decoded.resize(2560, 1600, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgba = decoded.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some((width as usize, height as usize, rgba.into_raw()))
+}

@@ -137,7 +137,7 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 
 ### 外观
 - **强调色**：绿色 / 青色 / 蓝色 / 琥珀 / 品红（整机面板、光标、图表同步变化）。
-- **壁纸**：自动扫描 `~/Pictures` 下最多 6 张 PNG，可选“无”；壁纸会被压暗以保持 HUD 可读性。
+- **壁纸**：自动列出 `~/Pictures`、`~/Downloads`、`~/Desktop`（含中文目录名）中最多 6 张图片，可选“无”；点“＋ 添加壁纸”会打开内置图片浏览器，可以逐级浏览整个文件系统，支持 PNG / JPG / JPEG / WEBP / BMP / GIF，点击图片立即应用并写入配置。壁纸会被压暗以保持 HUD 可读性。
 - **虚拟键盘**：开 / 关。
 - **光标大小**：小 / 中 / 大。
 - **光标样式**：默认（空心箭头）/ 白色 / 实心。
@@ -187,7 +187,7 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | `window` | 上次窗口几何 `x,y,w,h` | `0,0,1000,800` |
 | `window_maximized` | 上次是否最大化 | `true` / `false` |
 | `accent` | 强调色 | `绿色` / `青色` / `蓝色` / `琥珀` / `品红` |
-| `wallpaper` | 壁纸 PNG 路径 | `/home/kali/Pictures/a.png` |
+| `wallpaper` | 壁纸图片路径（PNG / JPG / JPEG / WEBP / BMP / GIF） | `/home/kali/Pictures/a.jpg` |
 | `keyboard` | 虚拟键盘 | `true` / `false` |
 | `key_effect` | 按键动效 | `标准` / `脉冲` / `流光` / `关闭` |
 | `sound` | 音效 | `true` / `false` |
@@ -196,7 +196,8 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 其他目录：
 
 - 生成的音效缓存：`~/.cache/blackk-ui/sfx/{tick,click,toggle}.wav`
-- 壁纸来源目录：`~/Pictures/*.png`
+- 壁纸自动列表目录：`~/Pictures`、`~/Downloads`、`~/Desktop`（含 `图片`、`下载`、`桌面`）下的 PNG / JPG / JPEG / WEBP / BMP / GIF
+- 壁纸解码失败会弹出通知，并在下次启动时重试
 
 ## 11. 常见问题
 
