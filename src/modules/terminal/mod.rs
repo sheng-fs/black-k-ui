@@ -112,7 +112,14 @@ impl Terminal {
         });
     }
 
-    pub fn draw(&mut self, painter: &Painter, rect: Rect, time: f32) {
+    pub fn draw(
+        &mut self,
+        painter: &Painter,
+        rect: Rect,
+        time: f32,
+        background: Color32,
+        wallpaper: Option<egui::TextureId>,
+    ) {
         let inner = panel(painter, rect, "SHELL // bk-sh");
 
         let font = FontId::monospace(11.0);
@@ -130,7 +137,20 @@ impl Terminal {
             THEME.muted,
         );
 
-        painter.rect_filled(inner, 0.0, Color32::from_rgb(5, 9, 12));
+        match wallpaper {
+            Some(texture) => {
+                painter.image(
+                    texture,
+                    inner,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                painter.rect_filled(inner, 0.0, background);
+            }
+            None => {
+                painter.rect_filled(inner, 0.0, background);
+            }
+        }
 
         for row in 0..self.screen.rows {
             let y = inner.min.y + row as f32 * cell_height;

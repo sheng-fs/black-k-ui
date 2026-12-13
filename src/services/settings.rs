@@ -83,6 +83,11 @@ pub struct Settings {
     pub sound: bool,
     /// Interface scale: `自动`, `100%`, `125%`, `150%` or `200%`.
     pub ui_scale: String,
+    /// Run console applications in an external terminal instead of the
+    /// built-in shell.
+    pub terminal_external: bool,
+    /// Built-in terminal background: `默认`, `纯黑`, `磨砂` or `壁纸`.
+    pub terminal_bg: String,
 }
 
 impl Default for Settings {
@@ -110,6 +115,8 @@ impl Default for Settings {
             key_effect: String::from("标准"),
             sound: true,
             ui_scale: String::from("自动"),
+            terminal_external: false,
+            terminal_bg: String::from("默认"),
         }
     }
 }
@@ -221,6 +228,14 @@ impl Settings {
                     }
                 }
                 "sound" => settings.sound = value == "true" || value == "1",
+                "terminal_external" => {
+                    settings.terminal_external = value == "true" || value == "1";
+                }
+                "terminal_bg" => {
+                    if matches!(value, "默认" | "纯黑" | "磨砂" | "壁纸") {
+                        settings.terminal_bg = value.to_string();
+                    }
+                }
                 _ => {}
             }
         }
@@ -264,6 +279,8 @@ impl Settings {
         text.push_str(&format!("ui_scale={}\n", self.ui_scale));
         text.push_str(&format!("key_effect={}\n", self.key_effect));
         text.push_str(&format!("sound={}\n", self.sound));
+        text.push_str(&format!("terminal_external={}\n", self.terminal_external));
+        text.push_str(&format!("terminal_bg={}\n", self.terminal_bg));
         let _ = std::fs::write(path, text);
     }
 
@@ -374,6 +391,25 @@ impl Settings {
         match self.cursor_style.as_str() {
             "白色" => 1,
             "实心" => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn set_terminal_bg_index(&mut self, index: u8) {
+        self.terminal_bg = match index {
+            1 => "纯黑",
+            2 => "磨砂",
+            3 => "壁纸",
+            _ => "默认",
+        }
+        .to_string();
+    }
+
+    pub fn terminal_bg_index(&self) -> u8 {
+        match self.terminal_bg.as_str() {
+            "纯黑" => 1,
+            "磨砂" => 2,
+            "壁纸" => 3,
             _ => 0,
         }
     }

@@ -21,7 +21,7 @@ use crate::modules::system::{draw_cpu, draw_memory, draw_sysinfo, draw_tasks};
 use crate::modules::terminal::Terminal;
 use crate::modules::threatmap::{MapHits, draw_threat_map};
 use crate::services::apps::{
-    AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, load_icon,
+    AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, load_icon, spawn_in_terminal,
 };
 use crate::services::auth;
 use crate::services::input::{Input, InputEvent};
@@ -80,6 +80,10 @@ enum SettingAction {
     Sound(bool),
     /// Interface scale: 0 auto, 1..=4 fixed percentages.
     UiScale(u8),
+    /// Run console applications in an external terminal.
+    TerminalExternal(bool),
+    /// Terminal background: 0 default, 1 black, 2 frosted, 3 wallpaper.
+    TerminalBg(u8),
     Close,
 }
 
@@ -1355,8 +1359,9 @@ impl Hud {
 
         // Center column: the live shell; application windows float above the
         // whole workspace (drawn later, after every HUD panel).
+        let (terminal_bg, terminal_image) = self.terminal_background();
         if let Some(terminal) = self.terminal.as_mut() {
-            terminal.draw(painter, center, time);
+            terminal.draw(painter, center, time, terminal_bg, terminal_image);
         } else {
             painter.text(
                 center.center(),
@@ -2178,15 +2183,38 @@ impl Hud {
         false
     }
 
+    /// Background for the built-in terminal: a colour, plus the wallpaper
+    /// texture for the frosted presets.
+    fn terminal_background(&self) -> (Color32, Option<egui::TextureId>) {
+        let wallpaper = self.wallpaper.as_ref().map(|texture| texture.id());
+        match self.settings.terminal_bg.as_str() {
+            "纯黑" => (Color32::from_rgb(0, 0, 0), None),
+            "磨砂" => (Color32::from_rgba_unmultiplied(5, 9, 12, 205), wallpaper),
+            "壁纸" => (Color32::from_rgba_unmultiplied(5, 9, 12, 160), wallpaper),
+            _ => (Color32::from_rgb(5, 9, 12), None),
+        }
+    }
+
     /// Launches a launcher entry and remembers it for the next new window.
     fn launch_app(&mut self, index: usize) {
         let Some(app) = self.apps.get(index) else {
             return;
         };
         let name = app.name.clone();
-        // Console tools run in the built-in shell instead of opening a
-        // separate terminal window.
+        // Console tools run inside a terminal; the settings choose between the
+        // built-in shell and a GUI terminal window.
         if app.terminal {
+            if self.settings.terminal_external {
+                let argv = app.argv().to_vec();
+                if spawn_in_terminal(&argv) {
+                    self.notify(
+                        tr("已在外部终端打开", "OPENED IN EXTERNAL TERMINAL"),
+                        &name,
+                        THEME.accent,
+                    );
+                    return;
+                }
+            }
             let command = app.command_line();
             match self.terminal.as_mut() {
                 Some(terminal) => {
@@ -3068,8 +3096,54 @@ impl Hud {
                         ),
                     ],
                 );
+                self.setting_row(
+                    painter,
+                    content,
+                    1,
+                    tr("终端应用", "CONSOLE APPS"),
+                    &[
+                        (
+                            tr("内置", "BUILT-IN"),
+                            !self.settings.terminal_external,
+                            SettingAction::TerminalExternal(false),
+                        ),
+                        (
+                            tr("外部", "EXTERNAL"),
+                            self.settings.terminal_external,
+                            SettingAction::TerminalExternal(true),
+                        ),
+                    ],
+                );
+                self.setting_row(
+                    painter,
+                    content,
+                    2,
+                    tr("终端背景", "TERM BACKGROUND"),
+                    &[
+                        (
+                            tr("默认", "DEFAULT"),
+                            self.settings.terminal_bg_index() == 0,
+                            SettingAction::TerminalBg(0),
+                        ),
+                        (
+                            tr("纯黑", "BLACK"),
+                            self.settings.terminal_bg_index() == 1,
+                            SettingAction::TerminalBg(1),
+                        ),
+                        (
+                            tr("磨砂", "FROST"),
+                            self.settings.terminal_bg_index() == 2,
+                            SettingAction::TerminalBg(2),
+                        ),
+                        (
+                            tr("壁纸", "WALLPAPER"),
+                            self.settings.terminal_bg_index() == 3,
+                            SettingAction::TerminalBg(3),
+                        ),
+                    ],
+                );
                 let button = Rect::from_min_size(
-                    pos2(content.min.x, content.min.y + 46.0),
+                    pos2(content.min.x, content.min.y + 132.0),
                     vec2(150.0, 30.0),
                 );
                 let hovered = self.cursor.is_some_and(|cursor| button.contains(cursor));
@@ -3097,7 +3171,7 @@ impl Hud {
                 );
                 self.settings_hits.push((SettingAction::LockNow, button));
                 painter.text(
-                    pos2(content.min.x, content.min.y + 88.0),
+                    pos2(content.min.x, content.min.y + 176.0),
                     Align2::LEFT_TOP,
                     tr(
                         "锁定后需要输入当前用户密码（PAM）解锁。",
@@ -5533,6 +5607,8 @@ impl Hud {
                 self.settings_open = false;
                 return;
             }
+            SettingAction::TerminalExternal(on) => self.settings.terminal_external = on,
+            SettingAction::TerminalBg(index) => self.settings.set_terminal_bg_index(index),
         }
         self.settings.save();
     }

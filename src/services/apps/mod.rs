@@ -84,55 +84,7 @@ impl AppEntry {
         let Some((program, args)) = self.command.split_first() else {
             return;
         };
-        let mut command = Command::new(program);
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            // Xwayland is the display path this compositor supports today.
-            // Force a dark GTK theme so client-drawn titlebars/frames match the
-            // black HUD chrome instead of the default light-blue Adwaita one.
-            .env("GDK_BACKEND", "x11")
-            .env("MOZ_ENABLE_WAYLAND", "0")
-            .env("QT_QPA_PLATFORM", "xcb")
-            .env("GTK_THEME", "Adwaita:dark")
-            .env("QT_STYLE_OVERRIDE", "Adwaita-Dark");
-        let stderr = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/blackk-app.log")
-            .ok();
-        command.stderr(stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
-        // The HUD may carry CAP_SYS_TTY_CONFIG, and bwrap refuses to run with
-        // unexpected capabilities. Drop every capability in the child.
-        unsafe {
-            command.pre_exec(|| {
-                libc::prctl(libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0, 0);
-                let mut header = CapHeader {
-                    version: 0x2008_0522,
-                    pid: 0,
-                };
-                let mut data = [
-                    CapData {
-                        effective: 0,
-                        permitted: 0,
-                        inheritable: 0,
-                    },
-                    CapData {
-                        effective: 0,
-                        permitted: 0,
-                        inheritable: 0,
-                    },
-                ];
-                libc::syscall(
-                    libc::SYS_capset,
-                    &mut header as *mut CapHeader,
-                    data.as_mut_ptr(),
-                );
-                Ok(())
-            });
-        }
-        match command.spawn() {
+        match spawn_program(program, args) {
             Ok(mut child) => {
                 // Reap the child so exited apps do not linger as zombies.
                 std::thread::spawn(move || {
@@ -142,6 +94,68 @@ impl AppEntry {
             Err(err) => eprintln!("[apps] failed to launch {program}: {err}"),
         }
     }
+
+    /// argv of this entry, used to run it inside an external terminal.
+    pub fn argv(&self) -> &[String] {
+        &self.command
+    }
+}
+
+/// Spawns a desktop application with the HUD's X11 environment.
+fn spawn_program(program: &str, args: &[String]) -> std::io::Result<std::process::Child> {
+    let mut command = Command::new(program);
+    // Xwayland is the display path this compositor supports today.
+    // Force a dark GTK theme so client-drawn titlebars/frames match the
+    // black HUD chrome instead of the default light-blue Adwaita one.
+    command
+        .args(args)
+        .env("GDK_BACKEND", "x11")
+        .env("MOZ_ENABLE_WAYLAND", "0")
+        .env("QT_QPA_PLATFORM", "xcb")
+        .env("GTK_THEME", "Adwaita:dark")
+        .env("QT_STYLE_OVERRIDE", "Adwaita-Dark");
+    prepare_child(&mut command);
+    let stderr = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/blackk-app.log")
+        .ok();
+    command.stderr(stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
+    command.spawn()
+}
+
+/// Opens `argv` in the first installed GUI terminal; `false` when none exists.
+pub fn spawn_in_terminal(argv: &[String]) -> bool {
+    const TERMINALS: [(&str, &str); 5] = [
+        ("qterminal", "-e"),
+        ("xfce4-terminal", "-x"),
+        ("konsole", "-e"),
+        ("xterm", "-e"),
+        ("gnome-terminal", "--"),
+    ];
+    for (terminal, flag) in TERMINALS {
+        if !in_path(terminal) {
+            continue;
+        }
+        let mut args = vec![flag.to_string()];
+        args.extend(argv.iter().cloned());
+        match spawn_program(terminal, &args) {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return true;
+            }
+            Err(err) => eprintln!("[apps] failed to open {terminal}: {err}"),
+        }
+    }
+    false
+}
+
+/// Looks a program up in `PATH`.
+fn in_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
 /// Prepares a child process launched from the HUD: detaches stdin/stdout and

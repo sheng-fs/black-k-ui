@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Settings → Session: choose whether console applications run in the built-in
+  shell or in an external terminal (`qterminal`, `xfce4-terminal`, `konsole`,
+  `xterm`, `gnome-terminal`).
+- Settings → Session: terminal background presets — default, solid black,
+  frosted wallpaper and wallpaper, applied live and persisted.
 - Console entries (`Terminal=true`) are discovered as well and run inside the
   built-in shell instead of opening another terminal window: launching one
   interrupts the current command and types the tool into the HUD terminal.
