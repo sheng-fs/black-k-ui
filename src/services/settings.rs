@@ -1,0 +1,394 @@
+//! Persisted desktop preferences.
+//!
+//! Stored as flat `key=value` lines in `~/.config/blackk-ui/settings.conf`,
+//! written whenever the settings panel changes something.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+/// One edge of the screen that can host a status bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BarEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl BarEdge {
+    /// Persisted token used in the comma separated `bars` setting.
+    pub fn key(self) -> &'static str {
+        match self {
+            BarEdge::Top => "top",
+            BarEdge::Bottom => "bottom",
+            BarEdge::Left => "left",
+            BarEdge::Right => "right",
+        }
+    }
+
+    /// Canonical ordering used when persisting the enabled edges.
+    fn order(self) -> u8 {
+        match self {
+            BarEdge::Top => 0,
+            BarEdge::Bottom => 1,
+            BarEdge::Left => 2,
+            BarEdge::Right => 3,
+        }
+    }
+}
+
+fn parse_edge(value: &str) -> Option<BarEdge> {
+    match value.trim() {
+        "top" => Some(BarEdge::Top),
+        "bottom" => Some(BarEdge::Bottom),
+        "left" => Some(BarEdge::Left),
+        "right" => Some(BarEdge::Right),
+        _ => None,
+    }
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    /// Frame rate while something animates (menus, dragging, app windows).
+    pub fps_cap: u32,
+    /// Frame rate for the idle desktop.
+    pub idle_fps: u32,
+    /// Enabled status bars, comma separated: `top,bottom,left,right`.
+    pub bars: String,
+    /// Cursor scale: 1.0 normal, 1.3 large, 1.6 extra large.
+    pub cursor_scale: f32,
+    /// Cursor palette: `默认`, `白色` or `实心`.
+    pub cursor_style: String,
+    /// Names of the applications pinned to the status bar (`;` separated).
+    /// Empty means "fall back to the first launcher entries".
+    pub pinned: String,
+    /// Show the login/lock screen when the HUD starts.
+    pub lock_on_start: bool,
+    /// Last application window geometry: `(x, y, width, height)`.
+    pub window: Option<(f32, f32, f32, f32)>,
+    /// Whether the last application window was maximised.
+    pub window_maximized: bool,
+    /// Accent name from `theme::ACCENTS` (e.g. `绿色`).
+    pub accent: String,
+    /// Absolute path of the desktop wallpaper PNG.
+    pub wallpaper: Option<String>,
+    /// Whether the on-screen keyboard is drawn.
+    pub keyboard: bool,
+    /// Press animation for the on-screen keyboard: `标准`, `脉冲`, `流光` or `关闭`.
+    pub key_effect: String,
+    /// Whether generated UI sound effects are played.
+    pub sound: bool,
+    /// Interface scale: `自动`, `100%`, `125%`, `150%` or `200%`.
+    pub ui_scale: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let bars = match std::env::var("BLACKK_STATUSBAR").as_deref() {
+            Ok("top") => "top",
+            Ok("left") => "left",
+            Ok("right") => "right",
+            _ => "bottom",
+        };
+        Self {
+            fps_cap: 60,
+            idle_fps: 20,
+            bars: bars.to_string(),
+            cursor_scale: 1.0,
+            cursor_style: String::from("默认"),
+            pinned: String::new(),
+            lock_on_start: false,
+            window: None,
+            window_maximized: false,
+            accent: String::from("绿色"),
+            wallpaper: None,
+            keyboard: true,
+            key_effect: String::from("标准"),
+            sound: true,
+            ui_scale: String::from("自动"),
+        }
+    }
+}
+
+fn config_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/tmp"));
+    PathBuf::from(home).join(".config/blackk-ui/settings.conf")
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let mut settings = Self::default();
+        let Ok(text) = std::fs::read_to_string(config_path()) else {
+            return settings;
+        };
+        let mut legacy_bar: Option<String> = None;
+        let mut bars_seen = false;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "fps_cap" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.fps_cap = v.clamp(15, 240);
+                    }
+                }
+                "idle_fps" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.idle_fps = v.clamp(5, 60);
+                    }
+                }
+                "bars" => {
+                    let mut edges: Vec<BarEdge> = value.split(',').filter_map(parse_edge).collect();
+                    edges.sort_by_key(|edge| edge.order());
+                    edges.dedup();
+                    if !edges.is_empty() {
+                        settings.bars = edges
+                            .iter()
+                            .map(|edge| edge.key())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        bars_seen = true;
+                    }
+                }
+                // Legacy single-position key, migrated when `bars` is absent.
+                "statusbar" => legacy_bar = Some(value.to_string()),
+                "cursor_scale" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.cursor_scale = v.clamp(0.8, 2.5);
+                    }
+                }
+                "cursor_style" => {
+                    if matches!(value, "默认" | "白色" | "实心") {
+                        settings.cursor_style = value.to_string();
+                    }
+                }
+                "pinned" => {
+                    let names: Vec<String> = value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    settings.pinned = names.join(";");
+                }
+                "lock_on_start" => settings.lock_on_start = value == "true" || value == "1",
+                "window" => {
+                    let parts: Vec<f32> = value
+                        .split(',')
+                        .filter_map(|part| part.trim().parse().ok())
+                        .collect();
+                    if parts.len() == 4 {
+                        settings.window = Some((parts[0], parts[1], parts[2], parts[3]));
+                    }
+                }
+                "window_maximized" => {
+                    settings.window_maximized = value == "true" || value == "1";
+                }
+                "accent" => {
+                    if !value.is_empty() {
+                        settings.accent = value.to_string();
+                    }
+                }
+                "wallpaper" => {
+                    if !value.is_empty() {
+                        settings.wallpaper = Some(value.to_string());
+                    }
+                }
+                "keyboard" => settings.keyboard = value == "true" || value == "1",
+                "ui_scale" => {
+                    if matches!(value, "自动" | "100%" | "125%" | "150%" | "200%") {
+                        settings.ui_scale = value.to_string();
+                    }
+                }
+                "key_effect" => {
+                    if matches!(value, "标准" | "脉冲" | "流光" | "关闭") {
+                        settings.key_effect = value.to_string();
+                    }
+                }
+                "sound" => settings.sound = value == "true" || value == "1",
+                _ => {}
+            }
+        }
+        if !bars_seen && let Some(legacy) = legacy_bar {
+            settings.bars = match legacy.as_str() {
+                "top" => "top",
+                "left" => "left",
+                "right" => "right",
+                _ => "bottom",
+            }
+            .to_string();
+        }
+        settings
+    }
+
+    pub fn save(&self) {
+        let path = config_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut text = format!(
+            "fps_cap={}\nidle_fps={}\nbars={}\ncursor_scale={}\ncursor_style={}\nlock_on_start={}\n",
+            self.fps_cap,
+            self.idle_fps,
+            self.bars,
+            self.cursor_scale,
+            self.cursor_style,
+            self.lock_on_start
+        );
+        text.push_str(&format!("pinned={}\n", self.pinned));
+        if let Some((x, y, w, h)) = self.window {
+            text.push_str(&format!("window={x:.0},{y:.0},{w:.0},{h:.0}\n"));
+        }
+        text.push_str(&format!("window_maximized={}\n", self.window_maximized));
+        text.push_str(&format!("accent={}\n", self.accent));
+        if let Some(wallpaper) = &self.wallpaper {
+            text.push_str(&format!("wallpaper={wallpaper}\n"));
+        }
+        text.push_str(&format!("keyboard={}\n", self.keyboard));
+        text.push_str(&format!("ui_scale={}\n", self.ui_scale));
+        text.push_str(&format!("key_effect={}\n", self.key_effect));
+        text.push_str(&format!("sound={}\n", self.sound));
+        let _ = std::fs::write(path, text);
+    }
+
+    /// Effective interface scale for the given framebuffer size.
+    ///
+    /// `自动` follows the physical resolution relative to the 1280×800 design
+    /// canvas, so high-DPI panels keep the same visual density.
+    pub fn ui_scale_factor(&self, width: f32, height: f32) -> f32 {
+        match self.ui_scale_index() {
+            1 => 1.0,
+            2 => 1.25,
+            3 => 1.5,
+            4 => 2.0,
+            _ => (height / 800.0).min(width / 1280.0).clamp(0.9, 2.4),
+        }
+    }
+
+    pub fn ui_scale_index(&self) -> u8 {
+        match self.ui_scale.as_str() {
+            "100%" => 1,
+            "125%" => 2,
+            "150%" => 3,
+            "200%" => 4,
+            _ => 0,
+        }
+    }
+
+    pub fn set_ui_scale_index(&mut self, index: u8) {
+        self.ui_scale = match index {
+            1 => "100%",
+            2 => "125%",
+            3 => "150%",
+            4 => "200%",
+            _ => "自动",
+        }
+        .to_string();
+    }
+
+    /// Delay between frames for the current interactive/idle state.
+    pub fn frame_budget(&self, busy: bool) -> Duration {
+        let fps = if busy {
+            self.fps_cap.max(15)
+        } else {
+            self.idle_fps.max(5)
+        };
+        Duration::from_millis((1000 / fps) as u64)
+    }
+
+    /// Enabled status bar edges in canonical order, never empty.
+    pub fn bar_edges(&self) -> Vec<BarEdge> {
+        let mut edges: Vec<BarEdge> = self.bars.split(',').filter_map(parse_edge).collect();
+        edges.sort_by_key(|edge| edge.order());
+        edges.dedup();
+        if edges.is_empty() {
+            edges.push(BarEdge::Bottom);
+        }
+        edges
+    }
+
+    pub fn has_bar(&self, edge: BarEdge) -> bool {
+        self.bar_edges().contains(&edge)
+    }
+
+    /// Toggles one edge on/off, keeping at least one bar visible.
+    pub fn toggle_bar(&mut self, edge: BarEdge) {
+        let mut edges = self.bar_edges();
+        if let Some(index) = edges.iter().position(|entry| *entry == edge) {
+            if edges.len() > 1 {
+                edges.remove(index);
+            }
+        } else {
+            edges.push(edge);
+        }
+        edges.sort_by_key(|entry| entry.order());
+        self.bars = edges
+            .iter()
+            .map(|entry| entry.key())
+            .collect::<Vec<_>>()
+            .join(",");
+    }
+
+    /// Names of the applications explicitly pinned by the user.
+    pub fn pinned_names(&self) -> Vec<String> {
+        self.pinned
+            .split(';')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    pub fn is_pinned(&self, name: &str) -> bool {
+        self.pinned_names().iter().any(|entry| entry == name)
+    }
+
+    /// Adds/removes an application name from the pinned list.
+    pub fn toggle_pinned(&mut self, name: &str) {
+        let mut names = self.pinned_names();
+        if let Some(index) = names.iter().position(|entry| entry == name) {
+            names.remove(index);
+        } else {
+            names.push(name.to_string());
+        }
+        self.pinned = names.join(";");
+    }
+
+    pub fn cursor_style_index(&self) -> u8 {
+        match self.cursor_style.as_str() {
+            "白色" => 1,
+            "实心" => 2,
+            _ => 0,
+        }
+    }
+
+    pub fn set_cursor_style_index(&mut self, index: u8) {
+        self.cursor_style = match index {
+            1 => "白色",
+            2 => "实心",
+            _ => "默认",
+        }
+        .to_string();
+    }
+
+    pub fn key_effect_index(&self) -> u8 {
+        match self.key_effect.as_str() {
+            "脉冲" => 1,
+            "流光" => 2,
+            "关闭" => 3,
+            _ => 0,
+        }
+    }
+
+    pub fn set_key_effect_index(&mut self, index: u8) {
+        self.key_effect = match index {
+            1 => "脉冲",
+            2 => "流光",
+            3 => "关闭",
+            _ => "标准",
+        }
+        .to_string();
+    }
+}

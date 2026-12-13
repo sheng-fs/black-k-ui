@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible problem with BLACK//K UI
+title: "bug: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please fill in as much
+        detail as you can — logs and screenshots help a lot.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `blackk-ui --version` or the commit hash.
+      placeholder: "0.1.0 / a1b2c3d"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Distribution, kernel, GPU, display resolution, VM or bare metal.
+      placeholder: "Kali Linux 2026.3, 7.1.5, virtio-vga, 1280x800, QEMU"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Boot the desktop
+        2. Click ...
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behaviour
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        `journalctl -u blackk-ui -n 100`, `/tmp/blackk-app.log`, or a screenshot.
+      render: shell
+    validations:
+      required: false

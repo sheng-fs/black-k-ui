@@ -1,0 +1,18 @@
+[package]
+name = "blackk-ui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+drm = "0.15"
+egui = { version = "0.38", features = ["default_fonts"] }
+libc = "0.2.191"
+png = "0.17"
+portable-pty = "0.9.0"
+signal-hook = "0.4.6"
+sysinfo = "0.40.5"
+vte = "0.15.0"
+wayland-protocols = { version = "0.31", features = ["server", "staging"] }
+wayland-server = "0.31"
+zbus = { version = "5", features = ["blocking-api"] }

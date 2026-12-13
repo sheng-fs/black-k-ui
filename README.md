@@ -1,0 +1,211 @@
+<div align="center">
+
+# BLACK//K UI
+
+**A full-screen sci-fi HUD desktop for Linux — Rust + egui, software-rasterized straight to DRM/KMS.**
+
+**English** · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Español](README.es.md)
+
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![egui](https://img.shields.io/badge/UI-egui-2f8f5b)](https://github.com/emilk/egui)
+[![Renderer](https://img.shields.io/badge/Renderer-CPU%20software-6e6e6e)](#tech-stack)
+[![DRM/KMS](https://img.shields.io/badge/Display-DRM%2FKMS-blue)](#tech-stack)
+[![Wayland](https://img.shields.io/badge/Compositor-Wayland-orange)](https://wayland.freedesktop.org/)
+[![Xwayland](https://img.shields.io/badge/X11-Xwayland-yellow)](#tech-stack)
+[![systemd](https://img.shields.io/badge/Service-systemd-111111?logo=systemd&logoColor=white)](#tech-stack)
+[![Platform](https://img.shields.io/badge/Platform-Linux-informational?logo=linux&logoColor=white)](#)
+[![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#)
+[![Status](https://img.shields.io/badge/Status-active-success)](#)
+
+</div>
+
+---
+
+## Running state
+
+<div align="center">
+
+![BLACK//K UI running](preview-running.png)
+
+*Live desktop: system / files / memory / launcher on the left, a real shell in the center,
+globe + CPU + processes + traffic on the right, on-screen keyboard and status bar at the bottom.*
+
+</div>
+
+---
+
+<a id="tech-stack"></a>
+
+## Tech stack
+
+| Layer | Technology |
+| :--- | :--- |
+| Language | **Rust** (edition 2024) |
+| UI & layout | **egui** — used as a painter/layout layer only, no OpenGL backend |
+| Rendering | **Custom CPU rasterizer** (`src/ui/render/software.rs`): texture atlas, triangle rasterization, alpha blending |
+| Display | **DRM/KMS dumb buffers** (XRGB8888), no GBM/EGL |
+| Session & device access | **systemd-logind** over D-Bus (`TakeDevice`, pause/resume on VT switch) |
+| Compositor | **Wayland server + Xwayland + openbox + xcompmgr** built into the process |
+| Terminal | **portable-pty + vte** with a custom screen buffer |
+| Metrics | **sysinfo** + `/proc` (`cpu`, memory, load, processes, sockets) |
+| Audio | Procedurally generated **WAV** + `pw-play` / `paplay` / `aplay` / `ffplay` / `mpv` |
+| Service | **systemd** unit on `tty1` with PAM session |
+
+---
+
+## Features
+
+| Area | Capability |
+| :--- | :--- |
+| HUD desktop | System info, files, memory, app launcher, terminal, globe, CPU / process / traffic panels, on-screen keyboard |
+| Status bars | Top / bottom / left / right, any combination; pinned apps, task buttons, system tray icons, notification bell, clock, power |
+| App search | Tap `Super` (`Win`) to open the start menu; type to filter apps, `Enter` launches the first result |
+| Task manager | Click the `CPU // LOAD` panel — launches the system task manager (`xfce4-taskmanager`, `gnome-system-monitor`, …) with a built-in fallback |
+| Wi-Fi | Click the network glyph: scan, pick an SSID, enter the passphrase (`nmcli`), results mirrored into the notification centre |
+| Power menu | Suspend / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |
+| Threat map | Click the globe for a Robinson-projection world map with meteor-style DDoS attacks; falls back to simulated data offline |
+| Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs |
+| X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close |
+| Settings | Up to 240 FPS, status-bar layout, lock screen, accent colour, wallpaper, cursor, key effects, sound, UI scale |
+| Lock screen | PAM-based system password, optional lock on startup |
+| i18n | UI follows the system locale (`zh*` → Chinese, otherwise English) |
+
+---
+
+## Screenshots
+
+| Desktop | Threat map |
+| :---: | :---: |
+| ![Desktop](preview-desktop.png) | ![Threat map](preview-threatmap.png) |
+
+| Settings | Power menu |
+| :---: | :---: |
+| ![Settings](preview-settings.png) | ![Power](preview-power.png) |
+
+| Boot animation | 125% UI scale |
+| :---: | :---: |
+| ![Boot](preview-boot.png) | ![UI scale](preview-ui-125.png) |
+
+---
+
+## Quick start
+
+### Build
+
+```bash
+cargo build --release
+```
+
+Requires Rust 1.85+ (edition 2024).
+
+### Install as a desktop service
+
+```bash
+sudo install -m755 target/release/blackk-ui /usr/local/bin/blackk-ui
+sudo install -m644 packaging/blackk-ui.service /etc/systemd/system/blackk-ui.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now blackk-ui
+```
+
+The unit runs as user `kali` on `tty1`. Adjust `User` / `Group` / `ExecStart` in
+`packaging/blackk-ui.service` for other distributions.
+
+### Run manually
+
+```bash
+sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `--card <path>` | DRM device, default `/dev/dri/card0` |
+| `--vt <path>` | Virtual terminal to take over, default `/dev/tty1` |
+| `--no-vt` | Do not switch to `KD_GRAPHICS` (debugging) |
+| `--seconds <n>` | Exit after n seconds (smoke test) |
+
+Optional runtime dependencies (features degrade gracefully when missing):
+
+- `xdotool` — X11 window move/resize
+- `Xwayland`, `openbox`, `xcompmgr` — graphical applications
+- `nmcli` (NetworkManager) — Wi-Fi scan/connect
+- `xfce4-taskmanager` / `gnome-system-monitor` — system task manager
+- `curl` — online threat feed
+- `pw-play` / `paplay` / `aplay` / `ffplay` / `mpv` / `play` — UI sound
+- `libpam.so.0` — lock-screen authentication
+- systemd-logind — DRM authorization, VT switch, session pause/resume
+
+---
+
+## Build checks
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo build --release
+```
+
+> All three commands pass with zero warnings on the current tree.
+
+---
+
+<a id="problems_and_diagnostics"></a>
+
+## Problems and diagnostics
+
+| Symptom | Check | Fix |
+| :--- | :--- | :--- |
+| Black screen / won't start | `journalctl -u blackk-ui -n 100` | Ensure `video` / `input` group access; no other process owns the VT or DRM master |
+| CJK text shows as boxes | `fc-list :lang=zh` | Install `NotoSansCJK`, `DroidSansFallback` or `wqy-microhei` |
+| Graphical apps fail to open | `echo $DISPLAY` | Install `Xwayland`, `openbox`, `xcompmgr`; check `/tmp/blackk-app.log` |
+| Task manager doesn't open | `pgrep -af taskmanager` | Install a system monitor; inspect `/tmp/blackk-app.log`; the built-in panel is the fallback |
+| Wi-Fi list is empty | `nmcli device` | Make sure a `wifi` device exists; `sudo rfkill unblock wifi`, then hit Refresh |
+| Threat map stays SIMULATED | `curl -I https://radware.com` | No network or missing `curl` — offline fallback is expected |
+| No sound | `wpctl status` / `pw-play file.wav` | Enable Settings → Appearance → Sound; VMs need an audio device (see `run-vm.sh`) |
+| Window content doesn't reflow while resizing | `xdotool windowsize <id> <w> <h>` | Install `xdotool`; X11 clients depend on it |
+| Mouse dead / cursor stuck | `ls /dev/input/event*` | Devices must be in the `input` group; VNC needs VMMouse absolute coordinates |
+| Wrong UI language | `locale` | UI follows the system locale (`zh*` → Chinese, otherwise English) |
+
+See also the [usage guide FAQ](docs/USAGE.md#11-常见问题) (Chinese).
+
+---
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [Usage guide](docs/USAGE.md) | Panels, mouse & shortcuts, status bar, settings, task manager, Wi-Fi, threat map, config file |
+| [Architecture](docs/ARCHITECTURE.md) | Render pipeline, threading, Wayland/X11 bridge, terminal, data collection, i18n |
+| [Contributing](CONTRIBUTING.md) | Development setup, coding standards, commit convention, translations, PR process |
+| [Code of Conduct](CODE_OF_CONDUCT.md) | Community expectations and enforcement |
+| [Security Policy](SECURITY.md) | Supported versions and private vulnerability reporting |
+| [Changelog](CHANGELOG.md) | Release history (current: **v0.1.0**) |
+
+> The detailed docs are currently written in Chinese.
+
+---
+
+## Project layout
+
+```text
+src/
+├── main.rs              # entry: KMS + logind + frame loop
+├── app/                 # HUD shell, theme, i18n, boot animation
+├── modules/             # terminal / globe / threat map / keyboard / system / network / files
+├── services/            # display / input / wayland / session / vt / location /
+│                        # netmon / telemetry / threats / sound / settings /
+│                        # apps / auth / wifi
+└── ui/                  # software renderer, panels, charts
+packaging/               # systemd unit
+tools/wlprobe/           # Wayland protocol probe
+docs/                    # USAGE.md / ARCHITECTURE.md
+```
+
+---
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
+
+This is an independent implementation; it is not affiliated with the eDEX-UI project
+and only draws stylistic inspiration from it.

@@ -1,0 +1,12 @@
+[package]
+name = "wlprobe"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.31", features = ["client"] }

@@ -1,0 +1,26 @@
+[Unit]
+Description=BLACK//K HUD desktop (DRM/KMS)
+Conflicts=getty@tty1.service
+After=systemd-user-sessions.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
+Restart=always
+RestartSec=1
+TTYPath=/dev/tty1
+TTYReset=no
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+User=kali
+Group=kali
+SupplementaryGroups=video input tty
+# Opens a real logind session on tty1 so the compositor can TakeControl and
+# receive TakeDevice/PauseDevice events instead of needing CAP_SYS_ADMIN.
+# VT switching also goes through logind; no ambient capabilities are needed,
+# and keeping the set empty lets sandboxed helpers (bwrap/glycin) work.
+PAMName=login
+
+[Install]
+WantedBy=multi-user.target

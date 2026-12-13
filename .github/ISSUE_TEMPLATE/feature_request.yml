@@ -1,0 +1,48 @@
+name: Feature request
+description: Suggest an idea or improvement for BLACK//K UI
+title: "feat: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / motivation
+      description: What are you trying to do? What is missing or inconvenient?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behaviour you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - HUD panels
+        - Status bar / tray / notifications
+        - Wi-Fi / network
+        - Task manager / processes
+        - Window management / X11
+        - Terminal
+        - Settings / themes
+        - Internationalization
+        - Performance / rendering
+        - Documentation
+  - type: textarea
+    id: extra
+    attributes:
+      label: Additional context
+      description: Mockups, screenshots or references are welcome.
+    validations:
+      required: false

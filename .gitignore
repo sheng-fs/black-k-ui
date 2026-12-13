@@ -1,0 +1,25 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# IDE / editor
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local config and logs
+/config/local.*
+*.log
+.env
+
+# Generated caches / screenshots
+/assets/cache/
+.screenshots/

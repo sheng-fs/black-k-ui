@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://github.com/sheng-fs/blackk-ui#readme
+    about: Usage guide, architecture notes and troubleshooting.
+  - name: Security report
+    url: https://github.com/sheng-fs/blackk-ui/security/advisories/new
+    about: Please report vulnerabilities privately, not as public issues.

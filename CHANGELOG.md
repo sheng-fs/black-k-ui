@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Planned
+
+- Additional UI translations and fonts
+- More theme presets
+
+## [0.1.0] - 2026-12-13
+
+Initial public release.
+
+### Added
+
+- Full-screen HUD desktop rendered by a custom CPU rasterizer directly to
+  DRM/KMS, driven by `egui` layout primitives.
+- Four configurable status bars (top / bottom / left / right) with pinned apps,
+  window tasks, system tray icons, notification bell, clock and a far-right
+  power button.
+- Session power menu (suspend / reboot / shutdown / log out / cancel) with
+  confirmation for reboot and shutdown.
+- Wi-Fi panel backed by `nmcli`: scan, select an SSID, enter a passphrase and
+  disconnect, with results mirrored into the notification centre.
+- Notification centre with unread badge, clear action and up to 40 entries.
+- System task manager integration (`xfce4-taskmanager`, `gnome-system-monitor`,
+  `plasma-systemmonitor`, `ksysguard`, `lxtask`) with a built-in process panel
+  fallback (`kill -9` support).
+- Start menu with live application search, category filters and `Super` toggle.
+- Built-in Wayland compositor with Xwayland, openbox and xcompmgr for running
+  graphical applications, including drag, edge resize, minimize / maximize /
+  close and per-window geometry memory.
+- Real PTY terminal with `vte` parsing (`fastfetch`, `htop`, ANSI colours).
+- Globe with IP-based geolocation and a Robinson-projection threat map with
+  live/simulated DDoS visualisation.
+- Settings panel: frame-rate caps up to 240 FPS, status-bar layout, pinned apps,
+  lock on startup, accent colours, wallpapers, cursor size/style, keyboard
+  effects, sound toggle and UI scale (auto / 100–200%).
+- PAM-based lock screen with login prompt support.
+- Procedurally generated UI sound effects (`tick`, `click`, `toggle`) with
+  player auto-detection.
+- Bilingual UI (Chinese / English) that follows the system locale.
+- Boot animation with scrolling green log output and progress bar.
+- Documentation: usage guide, architecture notes, README in English, Chinese,
+  Japanese, Korean and Spanish.
+
+### Fixed
+
+- X11 clients now reflow correctly while windows are resized.
+- Auxiliary tiny top-level windows (AT-SPI helpers) are no longer stretched to
+  full screen.
+- GTK task managers no longer abort on incomplete SVG icon themes.
+- Pointer mapping under non-100% UI scale.
+- Window geometry is clamped to the current screen on scale changes.
+
+### Security
+
+- Child processes drop inherited capabilities before spawning (bubblewrap
+  compatibility and least privilege).
+
+[Unreleased]: https://github.com/sheng-fs/blackk-ui/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/sheng-fs/blackk-ui/releases/tag/v0.1.0
