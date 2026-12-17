@@ -1,6 +1,6 @@
 # 技术架构
 
-BLACK//K UI 是一个单进程的 Rust 桌面环境：自行接管 DRM/KMS 与 evdev 输入，内置一个 Wayland 合成器用于承载 X11 应用，界面由 egui 构建并**在 CPU 上软件光栅化**后直接写入显卡帧缓冲。
+BLACK//K UI 是一个单进程的 Rust 桌面环境：自行接管 DRM/KMS 与 evdev 输入，内置一个 Wayland 合成器用于承载 X11 应用，界面由 egui 构建，可由**自研 CPU 软件光栅化器**或 **EGL/GLES3 GPU 渲染器**绘制后写入显卡帧缓冲。服务以 root 运行作为登录管理器（greeter），通过 PAM 验证任意系统账号后，再以该账号身份启动终端、应用与文件打开器。
 
 ## 1. 总览
 
@@ -20,7 +20,7 @@ systemd ── blackk-ui (单进程)
 
 ## 2. 启动流程（`src/main.rs`）
 
-1. 解析参数：`--card`（默认 `/dev/dri/card0`）、`--vt`（默认 `/dev/tty1`）、`--no-vt`、`--seconds`。
+1. 解析参数：`--card`（默认 `/dev/dri/card0`）、`--vt`（默认 `/dev/tty1`）、`--no-vt`、`--seconds`、`--renderer auto|gpu|software`、`--gpu-probe`、`--screenshot`、`--record`、`--no-login`。
 2. `VtGuard` 将 VT 切到 `KD_GRAPHICS`，屏蔽内核文本控制台。
 3. `Logind::connect()` 通过 D-Bus 打开本地会话并 `TakeDevice`，拿到带权限的 DRM fd；随后监听 `PauseDevice` / `ResumeDevice`，VT 切换时无需 `CAP_SYS_ADMIN`。
 4. `KmsDisplay` 选择 connector/mode，创建 dumb buffer 与 framebuffer，`set_crtc` 上屏。
@@ -35,8 +35,23 @@ systemd ── blackk-ui (单进程)
   - 接收 egui 的 `ClippedPrimitive`（三角形 + 纹理）；
   - 维护纹理图集，处理 `TexturesDelta`（字体图集、图标、壁纸）；
   - 逐三角形做扫描线光栅化、裁剪、alpha 混合，输出 `Vec<u32>`。
-- **egui**：只作为布局与绘制指令层使用，不启用 OpenGL。所有面板、文字、图表、光标都由 `Hud` 用 `Painter` 发出。
+- **egui**：只作为布局与绘制指令层使用，不绑定 GL 后端。所有面板、文字、图表、光标都由 `Hud` 用 `Painter` 发出。
+- **GPU 渲染器**（`src/ui/render/gpu.rs` + `src/services/gl.rs`）：
+  - 通过 `dlopen` 解析 `libEGL` / `libGLESv2` / `libgbm`，构建时不需要任何图形开发包；
+  - `GlContext` 用 GBM 设备创建 EGL 显示与 GLES3 上下文（无窗口 surfaceless，必要时回退 1×1 pbuffer）；
+  - 把 egui 的 `ClippedPrimitive` 上传为 VBO/IBO，`#version 300 es` 着色器采样 egui 纹理，`ONE, ONE_MINUS_SRC_ALPHA` 混合，逐图元 `glScissor` 裁剪；
+  - 渲染到离屏 FBO 后 `glReadPixels` 回读成与软件渲染器一致的 `0xAARRGGBB` 帧，因此 KMS 上屏、截图、录制对两个后端完全一致；
+  - `--renderer auto` 在 GL 驱动是 CPU 回退（llvmpipe / softpipe / swrast）或初始化失败时自动使用软件光栅化；`--renderer gpu` 可强制 GPU；`--gpu-probe` 打印驱动信息。
+- **窗口合成效果**：窗口外框使用 egui 圆角矩形与三层半透明偏移阴影；新窗口带 0.9→1.0 缩放 + 下滑的开启动画；内容纹理在下载入时对底角应用 alpha 圆角遮罩（`mask_bottom_corners`），从而在圆角外露出桌面；`window_effects` 设置可关闭全部效果。
+- **抓屏与录制**（`src/services/capture/`）：
+  - 截图：`save_png` 直接用 `png` 编码当前帧；`PrintScreen` 保存到 `~/Pictures/blackk-ui-<时间>.png`，`--screenshot` 可在指定延迟后保存并退出；
+  - 录制：`Recorder` 启动 `ffmpeg -f rawvideo -pix_fmt bgra ... libx264`，通过有界 `sync_channel(2)` 把帧送给写线程，按 `fps` 节流，ffmpeg 落后时丢帧；`Super+R` 切换录制到 `~/Videos/blackk-ui-<时间>.mp4`，顶栏显示闪烁 REC 徽标。
 - **字体**：egui 内置字体 + 运行时追加的系统 CJK 字体，保证中文标签可用。
+- **登录与会话切换**（`src/services/auth.rs`）：
+  - root 服务启动必出登录界面（`--no-login` 可调试跳过）；`LockScreen` 提供可编辑用户名 + 密码，`Tab` 切换字段、`Enter` 提交，点击字段聚焦；
+  - 通过 PAM（`login` / `su` 服务）在后台线程认证，支持 root 与普通用户；
+  - 登录成功后 `switch_session` 记录账号并把 `(uid, gid, 附加组)` 存入 `child_identity`：`spawn_program` 通过 `pre_exec` 执行 `setgroups/setgid/setuid`，终端通过 `su -l` 启动 shell，文件打开器复用同一路径；HUD 进程保持 root 以便随时再次切换用户；
+  - `apply_session_user` 更新 `HOME/USER/LOGNAME/SHELL` 环境变量并重新加载该用户的设置、壁纸、文件列表、应用列表、应用栏与终端。
 
 ## 4. 主循环与帧率
 
@@ -44,8 +59,10 @@ systemd ── blackk-ui (单进程)
 let output = ctx.run_ui(raw_input, |ui| hud.draw(ui, time, w, h));
 renderer.update_textures(&output.textures_delta);
 let primitives = ctx.tessellate(output.shapes, 1.0);
-renderer.paint(&primitives, bg);
-disp.present_argb(renderer.pixels());
+renderer.paint(&mut primitives, bg);
+let frame = renderer.pixels();       // GPU 后端在这里 glReadPixels
+recorder.push(frame);                // 可选录制
+disp.present_argb(frame);
 ```
 
 - 帧间隔由 `Hud::frame_budget()` 决定：

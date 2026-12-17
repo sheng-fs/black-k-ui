@@ -93,6 +93,9 @@ pub struct Settings {
     /// How visible the wallpaper is behind the built-in terminal, in percent
     /// (5–100, only used by the `磨砂` and `壁纸` backgrounds).
     pub terminal_alpha: u8,
+    /// Compositor effects for application windows: rounded corners, drop
+    /// shadows and open animations.
+    pub window_effects: bool,
 }
 
 impl Default for Settings {
@@ -124,6 +127,7 @@ impl Default for Settings {
             terminal_external: false,
             terminal_bg: String::from("默认"),
             terminal_alpha: 40,
+            window_effects: true,
         }
     }
 }
@@ -253,6 +257,9 @@ impl Settings {
                         settings.terminal_alpha = v.clamp(5, 100);
                     }
                 }
+                "window_effects" => {
+                    settings.window_effects = value == "true" || value == "1";
+                }
                 _ => {}
             }
         }
@@ -310,6 +317,7 @@ impl Settings {
         text.push_str(&format!("terminal_external={}\n", self.terminal_external));
         text.push_str(&format!("terminal_bg={}\n", self.terminal_bg));
         text.push_str(&format!("terminal_alpha={}\n", self.terminal_alpha));
+        text.push_str(&format!("window_effects={}\n", self.window_effects));
         text
     }
 
@@ -359,6 +367,7 @@ impl Settings {
                 };
                 self.terminal_alpha = v.clamp(5, 100);
             }
+            "window_effects" => self.window_effects = flag,
             "lock_on_start" => self.lock_on_start = flag,
             "keyboard" => self.keyboard = flag,
             "ui_scale" => self.ui_scale = value.to_string(),

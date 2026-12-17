@@ -11,15 +11,20 @@ pub struct FileEntry {
     pub path: PathBuf,
 }
 
+/// Home directory of the active session (`$HOME` first, then `/home/<user>`).
 pub fn home_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        let path = PathBuf::from(&home);
+        if !home.is_empty() && path.is_dir() {
+            return path;
+        }
+    }
     if let Ok(entries) = std::fs::read_dir("/home")
         && let Some(first) = entries.flatten().find(|entry| entry.path().is_dir())
     {
         return first.path();
     }
-    std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/"))
+    PathBuf::from("/")
 }
 
 pub fn scan(dir: &Path, limit: usize) -> Vec<FileEntry> {
@@ -45,12 +50,8 @@ pub fn scan(dir: &Path, limit: usize) -> Vec<FileEntry> {
 
 /// Opens a file or directory through the desktop opener.
 pub fn open_path(path: &Path) {
-    let _ = std::process::Command::new("xdg-open")
-        .arg(path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
+    let _ =
+        crate::services::apps::spawn_detached("xdg-open", &[path.to_string_lossy().into_owned()]);
 }
 
 /// Draws the folder-icon grid and returns clickable cells as `(entry, rect)`.

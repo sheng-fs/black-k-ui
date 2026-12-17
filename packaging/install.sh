@@ -17,15 +17,19 @@ BLACK//K UI installer
 
 Options:
   --prefix DIR   install prefix (default: $PREFIX)
-  --user NAME    account that owns the session (default: $RUN_USER)
+  --user NAME    account pre-selected on the login screen (default: $RUN_USER)
   --vt PATH      virtual terminal to take over (default: $VT)
   --card PATH    DRM device (default: $CARD)
   --no-service   only copy the binary, do not install the unit
   -h, --help     show this help
 
+The service runs as root because the login screen authenticates system accounts
+through PAM (root or regular users); desktop applications, terminals and files
+are then launched as the account you sign in with.
+
 Runtime dependencies (installed separately by your package manager):
   Xwayland openbox xcompmgr xdotool nmcli, an audio player
-  (pw-play / paplay / aplay / ffplay / mpv) and libpam.
+  (pw-play / paplay / aplay / ffplay / mpv), libpam and ffmpeg (for recording).
 EOF
 }
 
@@ -61,11 +65,10 @@ echo "[2/3] installing $PREFIX/bin/blackk-ui"
 install -Dm755 "$BIN" "$PREFIX/bin/blackk-ui"
 
 if [ "$WITH_SERVICE" -eq 1 ] && [ -f "$ROOT/packaging/blackk-ui.service" ]; then
-    echo "[3/3] installing systemd unit (user $RUN_USER, $VT)"
+    echo "[3/3] installing systemd unit (default login user $RUN_USER, $VT)"
     sed \
         -e "s#^ExecStart=.*#ExecStart=$PREFIX/bin/blackk-ui --vt $VT --card $CARD#" \
-        -e "s#^User=.*#User=$RUN_USER#" \
-        -e "s#^Group=.*#Group=$RUN_USER#" \
+        -e "s#^Environment=BLACKK_DEFAULT_USER=.*#Environment=BLACKK_DEFAULT_USER=$RUN_USER#" \
         -e "s#^TTYPath=.*#TTYPath=$VT#" \
         "$ROOT/packaging/blackk-ui.service" > "$UNIT_DIR/blackk-ui.service"
     systemctl daemon-reload

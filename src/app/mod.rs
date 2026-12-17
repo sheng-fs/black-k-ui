@@ -91,6 +91,8 @@ enum SettingAction {
     TerminalBg(u8),
     /// Built-in terminal wallpaper transparency in percent (5–100).
     TerminalAlpha(u8),
+    /// Toggle window compositor effects (rounded corners, shadows, animations).
+    WindowEffects(bool),
     Close,
 }
 
@@ -105,21 +107,31 @@ enum PowerAction {
     Cancel,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockField {
+    User,
+    Password,
+}
+
 struct LockScreen {
     active: bool,
-    /// True when the lock screen is the initial login prompt.
+    /// True when the login screen is the initial system login.
     login: bool,
+    focus: LockField,
+    username: String,
     password: String,
     error: Option<String>,
-    pending: Option<Receiver<Result<(), String>>>,
+    pending: Option<Receiver<Result<String, String>>>,
     attempts: u32,
 }
 
 impl LockScreen {
-    fn new(active: bool) -> Self {
+    fn new(active: bool, username: String) -> Self {
         Self {
             active,
             login: active,
+            focus: LockField::Password,
+            username,
             password: String::new(),
             error: None,
             pending: None,
@@ -162,6 +174,8 @@ struct WinState {
     maximized: bool,
     minimized: bool,
     aspect: f32,
+    /// Open animation progress (0 → 1).
+    open: f32,
 }
 
 /// Geometry remembered from the last application window so that newly
@@ -558,7 +572,7 @@ pub struct Hud {
     key_flash: Vec<(u16, f32)>,
     task_scroll: usize,
     tasks_rect: Rect,
-    wl_textures: HashMap<u64, (u64, TextureHandle)>,
+    wl_textures: HashMap<u64, (u64, f32, TextureHandle)>,
     wl_focus: Option<u64>,
     wl_mods: u32,
     wl_rects: Vec<(u64, Rect)>,
@@ -590,6 +604,7 @@ pub struct Hud {
     /// How many thumbnails may still be decoded during the current frame.
     thumb_budget: u8,
     lock: LockScreen,
+    lock_user_field: Rect,
     lock_field: Rect,
     lock_unlock: Rect,
     lock_since: f32,
@@ -598,10 +613,19 @@ pub struct Hud {
     super_used: bool,
     cursor_kind: CursorKind,
     cursor_style: CursorStyle,
+    /// True while the main loop is recording; draws the REC badge.
+    recording: bool,
+    record_since: f32,
+    /// Set by SUPER+R: the main loop toggles the recorder.
+    record_toggle: bool,
+    /// Set by PrintScreen: the main loop saves a PNG.
+    screenshot_requested: bool,
+    /// Timestamp of the previous window animation step.
+    anim_at: f32,
 }
 
 impl Hud {
-    pub fn new() -> Self {
+    pub fn new(skip_login: bool) -> Self {
         // Start Wayland first so the terminal shell inherits
         // XDG_RUNTIME_DIR / WAYLAND_DISPLAY.
         let wayland = Wayland::start();
@@ -630,6 +654,14 @@ impl Hud {
             _ => CursorStyle::Accent,
         };
         let dock = dock_from_settings(&settings.dock, &apps).unwrap_or_else(|| default_dock(&apps));
+        // Root starts as a greeter: an account must authenticate before the
+        // desktop is shown (unless `--no-login` is passed for debugging).
+        let require_login = settings.lock_on_start || (auth::is_root() && !skip_login);
+        let login_user = if require_login {
+            auth::default_login_user()
+        } else {
+            auth::current_user()
+        };
         let mut hud = Self {
             last_time: 0.0,
             fps: 0.0,
@@ -743,7 +775,7 @@ impl Hud {
             minimized_strip: Vec::new(),
             drag: None,
             ui_capture: false,
-            lock: LockScreen::new(settings.lock_on_start),
+            lock: LockScreen::new(require_login, login_user),
             settings,
             settings_open: false,
             settings_tab: 0,
@@ -758,6 +790,7 @@ impl Hud {
             wallpaper_picker: None,
             wallpaper_thumbs: HashMap::new(),
             thumb_budget: 3,
+            lock_user_field: Rect::NOTHING,
             lock_field: Rect::NOTHING,
             lock_unlock: Rect::NOTHING,
             lock_since: -10.0,
@@ -766,6 +799,11 @@ impl Hud {
             super_used: false,
             cursor_kind: CursorKind::Arrow,
             cursor_style,
+            recording: false,
+            record_since: 0.0,
+            record_toggle: false,
+            screenshot_requested: false,
+            anim_at: 0.0,
         };
         hud.refresh_wallpapers();
         hud
@@ -920,11 +958,24 @@ impl Hud {
                             continue;
                         }
                         for byte in bytes {
-                            if (byte.is_ascii_graphic() || byte == b' ')
-                                && self.lock.password.len() < 64
-                            {
-                                self.lock.password.push(byte as char);
-                                self.lock.error = None;
+                            match self.lock.focus {
+                                LockField::User => {
+                                    if self.lock.username.len() < 32
+                                        && (byte.is_ascii_alphanumeric()
+                                            || matches!(byte, b'_' | b'-' | b'.'))
+                                    {
+                                        self.lock.username.push(byte as char);
+                                        self.lock.error = None;
+                                    }
+                                }
+                                LockField::Password => {
+                                    if (byte.is_ascii_graphic() || byte == b' ')
+                                        && self.lock.password.len() < 64
+                                    {
+                                        self.lock.password.push(byte as char);
+                                        self.lock.error = None;
+                                    }
+                                }
                             }
                         }
                         continue;
@@ -961,18 +1012,49 @@ impl Hud {
                     if self.lock.active {
                         if pressed {
                             match code {
-                                1 => {
-                                    self.lock.password.clear();
-                                    self.lock.error = None;
+                                1 => match self.lock.focus {
+                                    LockField::User => {
+                                        self.lock.username.clear();
+                                        self.lock.error = None;
+                                    }
+                                    LockField::Password => {
+                                        self.lock.password.clear();
+                                        self.lock.error = None;
+                                    }
+                                },
+                                14 => match self.lock.focus {
+                                    LockField::User => {
+                                        self.lock.username.pop();
+                                        self.lock.error = None;
+                                    }
+                                    LockField::Password => {
+                                        self.lock.password.pop();
+                                        self.lock.error = None;
+                                    }
+                                },
+                                15 => {
+                                    self.lock.focus = match self.lock.focus {
+                                        LockField::User => LockField::Password,
+                                        LockField::Password => LockField::User,
+                                    };
                                 }
-                                14 => {
-                                    self.lock.password.pop();
-                                    self.lock.error = None;
+                                28 => {
+                                    if self.lock.focus == LockField::User
+                                        && !self.lock.username.trim().is_empty()
+                                    {
+                                        self.lock.focus = LockField::Password;
+                                    } else {
+                                        self.submit_unlock();
+                                    }
                                 }
-                                28 => self.submit_unlock(),
                                 _ => {}
                             }
                         }
+                        continue;
+                    }
+                    // PrintScreen captures the composited frame as a PNG.
+                    if pressed && code == 99 {
+                        self.screenshot_requested = true;
                         continue;
                     }
                     if self.tm_open {
@@ -1048,6 +1130,10 @@ impl Hud {
                             if self.settings_open {
                                 self.refresh_wallpapers();
                             }
+                            continue;
+                        }
+                        if code == 19 {
+                            self.record_toggle = true;
                             continue;
                         }
                     }
@@ -1131,9 +1217,14 @@ impl Hud {
                         if button == 272
                             && pressed
                             && let Some(cursor) = self.cursor
-                            && self.lock_unlock.contains(cursor)
                         {
-                            self.submit_unlock();
+                            if self.lock_user_field.contains(cursor) {
+                                self.lock.focus = LockField::User;
+                            } else if self.lock_field.contains(cursor) {
+                                self.lock.focus = LockField::Password;
+                            } else if self.lock_unlock.contains(cursor) {
+                                self.submit_unlock();
+                            }
                         }
                         continue;
                     }
@@ -1419,6 +1510,14 @@ impl Hud {
         }
 
         draw_topbar(painter, w, &metrics, self.fps);
+        if self.recording {
+            draw_recording_badge(
+                painter,
+                w,
+                (self.last_time - self.record_since).max(0.0),
+                self.last_time,
+            );
+        }
 
         // Status bars can be enabled on any combination of edges. Their rects
         // are computed first so the HUD panels shrink around them.
@@ -3472,12 +3571,30 @@ impl Hud {
                         ("30", self.settings.idle_fps == 30, SettingAction::Idle(30)),
                     ],
                 );
+                self.setting_row(
+                    painter,
+                    content,
+                    2,
+                    tr("窗口特效", "WINDOW EFFECTS"),
+                    &[
+                        (
+                            tr("开", "ON"),
+                            self.settings.window_effects,
+                            SettingAction::WindowEffects(true),
+                        ),
+                        (
+                            tr("关", "OFF"),
+                            !self.settings.window_effects,
+                            SettingAction::WindowEffects(false),
+                        ),
+                    ],
+                );
                 painter.text(
-                    pos2(content.min.x, content.min.y + 84.0),
+                    pos2(content.min.x, content.min.y + 124.0),
                     Align2::LEFT_TOP,
                     tr(
-                        "帧率越高动画越顺滑，CPU 占用也越高。",
-                        "Higher frame rates animate smoother but use more CPU.",
+                        "帧率越高动画越顺滑，CPU 占用也越高；窗口特效包含圆角、投影和开启动画。",
+                        "Higher frame rates use more CPU; window effects add rounded corners, shadows and open animations.",
                     ),
                     FontId::monospace(8.5),
                     THEME.muted,
@@ -3666,8 +3783,8 @@ impl Hud {
                     pos2(content.min.x, content.min.y + 250.0),
                     Align2::LEFT_TOP,
                     tr(
-                        "锁定后需要输入当前用户密码（PAM）解锁。",
-                        "Unlocking requires the current user password (PAM).",
+                        "锁定后输入系统账号和密码（PAM）即可登录，支持 root 或普通用户切换。",
+                        "Sign in with any system account password (PAM), including root.",
                     ),
                     FontId::monospace(8.5),
                     THEME.muted,
@@ -4372,7 +4489,7 @@ impl Hud {
     }
 
     /// Appends one entry to the message centre.
-    fn notify(&mut self, title: &str, body: &str, tone: Color32) {
+    pub fn notify(&mut self, title: &str, body: &str, tone: Color32) {
         self.notifications.push(Notification {
             time: clock_string(),
             title: title.to_string(),
@@ -5392,8 +5509,8 @@ impl Hud {
             THEME.muted,
         );
 
-        let width = 430.0f32.min(w - 80.0);
-        let height = 268.0f32.min(h - 150.0);
+        let width = 460.0f32.min(w - 80.0);
+        let height = 306.0f32.min(h - 150.0);
         let rect = Rect::from_center_size(pos2(w * 0.5, h * 0.53), vec2(width, height));
         painter.rect_filled(rect, 10.0, Color32::BLACK);
         painter.rect_stroke(
@@ -5408,8 +5525,13 @@ impl Hud {
             Stroke::new(1.0, THEME.line),
             StrokeKind::Inside,
         );
+        painter.rect_filled(
+            Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 1.0)),
+            0.0,
+            THEME.accent.linear_multiply(0.4),
+        );
 
-        let dot = pos2(rect.center().x, rect.min.y + 34.0);
+        let dot = pos2(rect.center().x, rect.min.y + 28.0);
         let pulse = (time * 1.6).sin() * 0.5 + 0.5;
         painter.circle_stroke(
             dot,
@@ -5419,39 +5541,111 @@ impl Hud {
         painter.circle_filled(dot, 4.0, THEME.accent);
 
         painter.text(
-            pos2(rect.center().x, rect.min.y + 66.0),
+            pos2(rect.center().x, rect.min.y + 54.0),
             Align2::CENTER_CENTER,
             if self.lock.login {
-                tr("登 录 // LOGIN", "LOGIN")
+                tr("系 统 登 录 // LOGIN", "SYSTEM LOGIN")
             } else {
-                tr("已 锁 定 // LOCKED", "LOCKED")
+                tr("会 话 已 锁 定 // LOCKED", "SESSION LOCKED")
             },
             FontId::monospace(12.0),
             THEME.accent,
         );
         painter.text(
-            pos2(rect.center().x, rect.min.y + 88.0),
+            pos2(rect.center().x, rect.min.y + 76.0),
             Align2::CENTER_CENTER,
-            format!("{}@blackk", auth::current_user()),
-            FontId::monospace(9.0),
+            match auth::session_user() {
+                Some(user) => format!(
+                    "{}@blackk · {}",
+                    user.name,
+                    tr("输入任意系统账号可切换用户", "SIGN IN TO SWITCH USER")
+                ),
+                None => tr(
+                    "输入系统账号和密码（支持 root / 普通用户）",
+                    "ENTER A SYSTEM ACCOUNT (ROOT OR REGULAR USER)",
+                )
+                .to_string(),
+            },
+            FontId::monospace(8.5),
             THEME.muted,
         );
 
+        // Username field.
+        let user_field = Rect::from_min_size(
+            pos2(rect.min.x + 26.0, rect.min.y + 94.0),
+            vec2(rect.width() - 52.0, 32.0),
+        );
+        let user_hovered = self
+            .cursor
+            .is_some_and(|cursor| user_field.contains(cursor));
+        let user_focused = self.lock.focus == LockField::User;
+        painter.rect_filled(user_field, 5.0, Color32::from_rgb(3, 10, 8));
+        painter.rect_stroke(
+            user_field,
+            5.0,
+            Stroke::new(
+                if user_focused { 1.5 } else { 1.0 },
+                if user_focused || user_hovered {
+                    THEME.accent
+                } else {
+                    THEME.line
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            pos2(user_field.min.x + 10.0, user_field.center().y),
+            Align2::LEFT_CENTER,
+            "USR",
+            FontId::monospace(8.0),
+            THEME.muted,
+        );
+        if self.lock.username.is_empty() {
+            painter.text(
+                pos2(user_field.min.x + 42.0, user_field.center().y),
+                Align2::LEFT_CENTER,
+                tr("用户名…", "USERNAME…"),
+                FontId::monospace(10.0),
+                THEME.muted,
+            );
+        } else {
+            painter.text(
+                pos2(user_field.min.x + 42.0, user_field.center().y),
+                Align2::LEFT_CENTER,
+                &self.lock.username,
+                FontId::monospace(10.5),
+                THEME.text,
+            );
+        }
+        if user_focused && self.lock.pending.is_none() && (time * 2.0) % 1.0 < 0.55 {
+            let caret_x = user_field.min.x + 44.0 + self.lock.username.chars().count() as f32 * 7.0;
+            painter.line_segment(
+                [
+                    pos2(caret_x, user_field.center().y - 8.0),
+                    pos2(caret_x, user_field.center().y + 8.0),
+                ],
+                Stroke::new(1.5, THEME.accent),
+            );
+        }
+        self.lock_user_field = user_field;
+
+        // Password field.
         let field = Rect::from_min_size(
-            pos2(rect.min.x + 26.0, rect.min.y + 108.0),
-            vec2(rect.width() - 52.0, 34.0),
+            pos2(rect.min.x + 26.0, rect.min.y + 136.0),
+            vec2(rect.width() - 52.0, 32.0),
         );
         let field_hovered = self.cursor.is_some_and(|cursor| field.contains(cursor));
+        let field_focused = self.lock.focus == LockField::Password;
         painter.rect_filled(field, 5.0, Color32::from_rgb(3, 10, 8));
         painter.rect_stroke(
             field,
             5.0,
             Stroke::new(
-                1.0,
-                if field_hovered {
+                if field_focused { 1.5 } else { 1.0 },
+                if field_focused || field_hovered {
                     THEME.accent
                 } else {
-                    THEME.accent_dim
+                    THEME.line
                 },
             ),
             StrokeKind::Inside,
@@ -5459,11 +5653,11 @@ impl Hud {
         painter.text(
             pos2(field.min.x + 10.0, field.center().y),
             Align2::LEFT_CENTER,
-            ">",
-            FontId::monospace(11.0),
-            THEME.accent,
+            "PWD",
+            FontId::monospace(8.0),
+            THEME.muted,
         );
-        let dots_x = field.min.x + 26.0;
+        let dots_x = field.min.x + 42.0;
         if self.lock.password.is_empty() {
             painter.text(
                 pos2(dots_x, field.center().y),
@@ -5471,13 +5665,13 @@ impl Hud {
                 if self.lock.pending.is_some() {
                     tr("验证中…", "VERIFYING…")
                 } else {
-                    tr("输入密码…", "ENTER PASSWORD…")
+                    tr("密码…", "PASSWORD…")
                 },
-                FontId::monospace(9.5),
+                FontId::monospace(10.0),
                 THEME.muted,
             );
         } else {
-            let count = self.lock.password.chars().count().min(24);
+            let count = self.lock.password.chars().count().min(26);
             for index in 0..count {
                 painter.circle_filled(
                     pos2(dots_x + index as f32 * 11.0 + 4.0, field.center().y),
@@ -5486,8 +5680,8 @@ impl Hud {
                 );
             }
         }
-        if self.lock.pending.is_none() && (time * 2.0) % 1.0 < 0.55 {
-            let caret_x = dots_x + self.lock.password.chars().count().min(24) as f32 * 11.0;
+        if field_focused && self.lock.pending.is_none() && (time * 2.0) % 1.0 < 0.55 {
+            let caret_x = dots_x + self.lock.password.chars().count().min(26) as f32 * 11.0;
             painter.line_segment(
                 [
                     pos2(caret_x, field.center().y - 8.0),
@@ -5529,7 +5723,7 @@ impl Hud {
         }
 
         let button =
-            Rect::from_center_size(pos2(rect.center().x, status_y + 34.0), vec2(190.0, 34.0));
+            Rect::from_center_size(pos2(rect.center().x, status_y + 30.0), vec2(210.0, 32.0));
         let button_hovered = self.cursor.is_some_and(|cursor| button.contains(cursor));
         painter.rect_filled(
             button,
@@ -5549,7 +5743,7 @@ impl Hud {
         painter.text(
             button.center(),
             Align2::CENTER_CENTER,
-            tr("解 锁  [ENTER]", "UNLOCK  [ENTER]"),
+            tr("登 录  [ENTER]", "SIGN IN  [ENTER]"),
             FontId::monospace(10.0),
             THEME.accent,
         );
@@ -5559,21 +5753,20 @@ impl Hud {
             pos2(rect.center().x, rect.max.y - 14.0),
             Align2::CENTER_CENTER,
             tr(
-                "ENTER 确认 · ESC 清空 · SUPER+L 锁定",
-                "ENTER CONFIRM · ESC CLEAR · SUPER+L LOCK",
+                "TAB 切换 用户名/密码 · ENTER 登录 · SUPER+L 锁定",
+                "TAB FIELD · ENTER SIGN IN · SUPER+L LOCK",
             ),
             FontId::monospace(8.0),
             THEME.muted,
         );
 
-        if field_hovered {
+        if user_hovered || field_hovered {
             self.cursor_kind = CursorKind::Text;
         } else if button_hovered {
             self.cursor_kind = CursorKind::Hand;
         }
     }
 
-    /// Draws mapped Wayland client windows on the full-screen workspace layer.
     fn draw_windows(&mut self, ui: &egui::Ui, painter: &Painter, center: Rect) {
         let infos = visible_windows(
             self.wayland
@@ -5634,8 +5827,20 @@ impl Hud {
                     maximized: memory.maximized,
                     minimized: false,
                     aspect: 0.0,
+                    open: 0.0,
                 }
             });
+        }
+
+        let effects = self.settings.window_effects;
+        let dt = (self.last_time - self.anim_at).clamp(0.0, 0.1);
+        self.anim_at = self.last_time;
+        for state in self.win_states.values_mut() {
+            if effects {
+                state.open = (state.open + dt * 4.5).min(1.0);
+            } else {
+                state.open = 1.0;
+            }
         }
 
         let mut minimized = Vec::new();
@@ -5789,8 +5994,33 @@ impl Hud {
                 top += row_height;
                 rect
             };
+            // Open animation: scale up and slide into place.
+            let frame = if effects && state.open < 1.0 {
+                let ease = 1.0 - (1.0 - state.open).powi(3);
+                let center = frame.center();
+                Rect::from_center_size(
+                    center + vec2(0.0, (1.0 - ease) * 18.0),
+                    frame.size() * (0.9 + 0.1 * ease),
+                )
+            } else {
+                frame
+            };
+            let radius = if effects { 8.0 } else { 0.0 };
+            if effects {
+                for (spread, offset, alpha) in [(14.0, 9.0, 24u8), (8.0, 5.0, 42), (3.0, 2.0, 70)] {
+                    let shadow = Rect::from_min_max(
+                        pos2(frame.min.x - spread, frame.min.y - spread + offset),
+                        pos2(frame.max.x + spread, frame.max.y + spread + offset),
+                    );
+                    painter.rect_filled(
+                        shadow,
+                        radius + spread * 0.6,
+                        Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+                    );
+                }
+            }
             // Pure-black chrome with green window controls.
-            painter.rect_filled(frame, 0.0, Color32::BLACK);
+            painter.rect_filled(frame, radius, Color32::BLACK);
             let title_height = 20.0f32.min((frame.height() - 8.0).max(0.0));
             let titlebar =
                 Rect::from_min_max(frame.min, pos2(frame.max.x, frame.min.y + title_height));
@@ -5803,13 +6033,13 @@ impl Hud {
             );
             painter.rect_stroke(
                 frame,
-                0.0,
+                radius,
                 Stroke::new(2.0, Color32::BLACK),
                 egui::StrokeKind::Inside,
             );
             painter.rect_stroke(
                 frame.shrink(1.0),
-                0.0,
+                (radius - 1.0).max(0.0),
                 Stroke::new(
                     1.0,
                     if Some(info.id) == focused {
@@ -5876,7 +6106,13 @@ impl Hud {
             } else {
                 slot
             };
-            if let Some(texture) = self.wl_texture(ui, info) {
+            let corner_px = if effects && radius > 0.0 && info.width > 0 && image_rect.width() > 1.0
+            {
+                (radius - 1.0) * info.width as f32 / image_rect.width()
+            } else {
+                0.0
+            };
+            if let Some(texture) = self.wl_texture(ui, info, corner_px) {
                 painter.image(
                     texture.id(),
                     image_rect,
@@ -5927,7 +6163,7 @@ impl Hud {
                 ),
                 vec2(info.width as f32 * sx, info.height as f32 * sy),
             );
-            if let Some(texture) = self.wl_texture(ui, info) {
+            if let Some(texture) = self.wl_texture(ui, info, 0.0) {
                 painter.image(
                     texture.id(),
                     rect,
@@ -6058,20 +6294,30 @@ impl Hud {
         }
     }
 
-    fn wl_texture(&mut self, ui: &egui::Ui, info: &WindowInfo) -> Option<TextureHandle> {
+    /// Window texture for `info`, rounded at the bottom corners by `corner`
+    /// texture pixels (0 disables the mask for popups/overlays).
+    fn wl_texture(
+        &mut self,
+        ui: &egui::Ui,
+        info: &WindowInfo,
+        corner: f32,
+    ) -> Option<TextureHandle> {
         let stale = self
             .wl_textures
             .get(&info.id)
-            .map(|(version, _)| *version != info.version)
+            .map(|(version, radius, _)| *version != info.version || (*radius - corner).abs() > 0.5)
             .unwrap_or(true);
         if stale
-            && let Some((width, height, pixels)) = self
+            && let Some((width, height, mut pixels)) = self
                 .wayland
                 .as_ref()
                 .and_then(|wayland| wayland.copy_pixels(info.id))
             && width > 0
             && height > 0
         {
+            if corner > 0.5 {
+                mask_bottom_corners(&mut pixels, width, height, corner);
+            }
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [width as usize, height as usize],
                 &pixels,
@@ -6081,15 +6327,34 @@ impl Hud {
                 image,
                 egui::TextureOptions::NEAREST,
             );
-            self.wl_textures.insert(info.id, (info.version, texture));
+            self.wl_textures
+                .insert(info.id, (info.version, corner, texture));
         }
         self.wl_textures
             .get(&info.id)
-            .map(|(_, texture)| texture.clone())
+            .map(|(_, _, texture)| texture.clone())
     }
 
     pub fn take_vt_request(&mut self) -> Option<u32> {
         self.vt_request.take()
+    }
+
+    /// True once after SUPER+R was pressed.
+    pub fn take_record_toggle(&mut self) -> bool {
+        std::mem::take(&mut self.record_toggle)
+    }
+
+    /// True once after PrintScreen was pressed.
+    pub fn take_screenshot_request(&mut self) -> bool {
+        std::mem::take(&mut self.screenshot_requested)
+    }
+
+    /// Reflects the recorder state in the top-bar REC badge.
+    pub fn set_recording(&mut self, active: bool) {
+        if active && !self.recording {
+            self.record_since = self.last_time;
+        }
+        self.recording = active;
     }
 
     pub fn set_input_grabbed(&mut self, grabbed: bool) {
@@ -6142,6 +6407,10 @@ impl Hud {
         self.pressed.clear();
         self.lock.active = true;
         self.lock.login = false;
+        self.lock.focus = LockField::Password;
+        self.lock.username = auth::session_user()
+            .map(|user| user.name)
+            .unwrap_or_else(auth::current_user);
         self.lock.password.clear();
         self.lock.error = None;
         self.lock.pending = None;
@@ -6150,19 +6419,41 @@ impl Hud {
         self.notify("SESSION", tr("桌面已锁定", "Desktop locked"), THEME.cyan);
     }
 
+    fn unlock_session(&mut self) {
+        self.lock.active = false;
+        self.lock.login = false;
+        self.lock.focus = LockField::Password;
+        self.lock.password.clear();
+        self.lock.error = None;
+        self.lock.attempts = 0;
+        self.flush_input();
+    }
+
     fn submit_unlock(&mut self) {
         if self.lock.pending.is_some() {
             return;
         }
+        let user = if self.lock.username.trim().is_empty() {
+            auth::default_login_user()
+        } else {
+            self.lock.username.trim().to_string()
+        };
         if self.lock.password.is_empty() {
             self.lock.error = Some(tr("请输入密码", "Password required").to_string());
             return;
         }
-        let user = auth::current_user();
+        if auth::lookup_user(&user).is_none() {
+            self.lock.error = Some(pick(
+                format!("用户不存在: {user}"),
+                format!("No such user: {user}"),
+            ));
+            return;
+        }
         let password = std::mem::take(&mut self.lock.password);
         let (tx, rx) = mpsc::channel();
+        let account = user.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(auth::verify(&user, &password));
+            let _ = tx.send(auth::verify(&account, &password).map(|()| account));
         });
         self.lock.pending = Some(rx);
         self.lock.error = None;
@@ -6173,14 +6464,34 @@ impl Hud {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(())) => {
+            Ok(Ok(user)) => {
                 self.lock.pending = None;
-                self.lock.active = false;
-                self.lock.login = false;
-                self.lock.password.clear();
-                self.lock.error = None;
-                self.lock.attempts = 0;
-                self.flush_input();
+                let same = auth::session_user()
+                    .map(|current| current.name == user)
+                    .unwrap_or(false);
+                if same {
+                    self.unlock_session();
+                } else {
+                    match auth::switch_session(&user) {
+                        Ok(record) => {
+                            auth::set_session_user(Some(record.clone()));
+                            self.apply_session_user(&record);
+                            self.unlock_session();
+                            self.notify(
+                                "SESSION",
+                                &pick(
+                                    format!("已登录为 {}", record.name),
+                                    format!("Signed in as {}", record.name),
+                                ),
+                                THEME.accent,
+                            );
+                        }
+                        Err(message) => {
+                            self.lock.error = Some(message);
+                            self.lock.attempts += 1;
+                        }
+                    }
+                }
             }
             Ok(Err(message)) => {
                 self.lock.pending = None;
@@ -6194,6 +6505,47 @@ impl Hud {
             }
             Err(TryRecvError::Empty) => {}
         }
+    }
+
+    /// Switches the desktop UI, preferences and child credentials to `user`.
+    fn apply_session_user(&mut self, user: &auth::UserRecord) {
+        // Settings, app discovery, home folders and spawned shells all read
+        // these variables, so point the process environment at the account.
+        unsafe {
+            std::env::set_var("HOME", &user.home);
+            std::env::set_var("USER", &user.name);
+            std::env::set_var("LOGNAME", &user.name);
+            std::env::set_var("SHELL", &user.shell);
+        }
+        self.settings = Settings::load();
+        theme::set_accent(theme::accent_rgb(&self.settings.accent));
+        self.cursor_style = match self.settings.cursor_style.as_str() {
+            "白色" => CursorStyle::White,
+            "实心" => CursorStyle::Solid,
+            _ => CursorStyle::Accent,
+        };
+        self.sound = Sound::new(
+            self.settings.sound,
+            SoundPack::from_settings(&self.settings.sound_pack),
+        );
+        self.wallpaper_path = self.settings.wallpaper.clone();
+        self.wallpaper = None;
+        self.wallpaper_thumbs.clear();
+        self.refresh_wallpapers();
+        self.files_dir = home_dir();
+        self.files.clear();
+        self.files_scroll = 0;
+        self.files_at = -10.0;
+        let mut apps = discover();
+        self.app_groups = discover_groups(&mut apps, i18n::lang() == i18n::Lang::Zh);
+        self.app_icons = vec![None; apps.len()];
+        self.app_icons_ready = false;
+        self.apps = apps;
+        self.dock = dock_from_settings(&self.settings.dock, &self.apps)
+            .unwrap_or_else(|| default_dock(&self.apps));
+        self.launcher_offset = 0;
+        self.terminal = Terminal::spawn(80, 24);
+        self.lock.username = user.name.clone();
     }
 
     fn apply_setting(&mut self, action: SettingAction) {
@@ -6290,6 +6642,7 @@ impl Hud {
             SettingAction::TerminalAlpha(value) => {
                 self.settings.terminal_alpha = value.clamp(5, 100);
             }
+            SettingAction::WindowEffects(on) => self.settings.window_effects = on,
             SettingAction::SoundPack(index) => {
                 self.settings.set_sound_pack_index(index);
                 self.sound
@@ -6613,6 +6966,46 @@ fn cursor_paint(style: CursorStyle) -> CursorPaint {
     }
 }
 
+/// Rounds the bottom corners of a straight-alpha RGBA window texture in place.
+fn mask_bottom_corners(pixels: &mut [u8], width: u32, height: u32, corner: f32) {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 4 || h < 4 || pixels.len() < w * h * 4 {
+        return;
+    }
+    let r = corner.min(w as f32 * 0.5).min(h as f32 * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    let (wf, hf) = (w as f32, h as f32);
+    let top = ((hf - r).floor() as usize).min(h);
+    for y in top..h {
+        let dy = hf - (y as f32 + 0.5);
+        for x in 0..w {
+            let px = x as f32 + 0.5;
+            let dx = if px < r {
+                r - px
+            } else if px > wf - r {
+                px - (wf - r)
+            } else {
+                continue;
+            };
+            let dist = (dx * dx + dy * dy).sqrt();
+            let alpha = if dist <= r - 0.5 {
+                1.0
+            } else if dist >= r + 0.5 {
+                0.0
+            } else {
+                r + 0.5 - dist
+            };
+            if alpha < 1.0 {
+                let index = (y * w + x) * 4 + 3;
+                pixels[index] = ((pixels[index] as f32) * alpha).round() as u8;
+            }
+        }
+    }
+}
+
 /// UV rectangle that crops an image of `size` to fill `target` without
 /// stretching it (`object-fit: cover`).
 fn cover_uv(size: egui::Vec2, target: Rect) -> Rect {
@@ -6886,10 +7279,14 @@ fn draw_topbar(painter: &Painter, width: f32, metrics: &MetricsSnapshot, fps: f3
         FontId::monospace(10.0),
         THEME.muted,
     );
+    let user = auth::session_user()
+        .map(|user| user.name)
+        .unwrap_or_else(auth::current_user);
+    let initial = user.chars().next().unwrap_or('k').to_ascii_lowercase();
     painter.text(
         pos2(258.0, 28.0),
         Align2::LEFT_CENTER,
-        format!("k@{}   ·   DRM/KMS   ·   TTY1", metrics.host),
+        format!("{initial}@{}   ·   DRM/KMS   ·   TTY1", metrics.host),
         FontId::monospace(9.5),
         THEME.muted,
     );
@@ -7927,6 +8324,33 @@ fn settings_tab_name(name: &str) -> &'static str {
 
 fn frame_label_width(title: &str) -> f32 {
     (title.chars().count().min(18) as f32 * 5.4).max(30.0)
+}
+
+/// Blinking REC indicator drawn in the middle of the top bar while recording.
+fn draw_recording_badge(painter: &Painter, width: f32, elapsed: f32, time: f32) {
+    let blink = ((time * 2.0) as i32) % 2 == 0;
+    let center = pos2(width * 0.5 - 30.0, 18.0);
+    painter.circle_filled(
+        center,
+        4.0,
+        if blink {
+            Color32::from_rgb(255, 70, 90)
+        } else {
+            Color32::from_rgb(110, 28, 38)
+        },
+    );
+    let text = format!(
+        "REC {:02}:{:02}",
+        (elapsed / 60.0) as u32,
+        (elapsed % 60.0) as u32
+    );
+    painter.text(
+        pos2(center.x + 10.0, center.y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::monospace(9.0),
+        Color32::from_rgb(255, 110, 125),
+    );
 }
 
 fn clock_string() -> String {

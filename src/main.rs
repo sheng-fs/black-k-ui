@@ -9,11 +9,15 @@ use egui::{Rect, pos2, vec2};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::app::Hud;
+use crate::app::i18n::pick;
+use crate::app::theme::THEME;
+use crate::services::capture::{self, Recorder};
 use crate::services::display::legacy::KmsDisplay;
+use crate::services::gl;
 use crate::services::session::{Logind, SessionEvent};
 use crate::services::settings::Settings;
 use crate::services::vt::{VtController, VtGuard};
-use crate::ui::render::SoftwareRenderer;
+use crate::ui::render::{GpuRenderer, Renderer, SoftwareRenderer};
 
 mod app;
 mod core;
@@ -32,13 +36,23 @@ Run:
   --vt <path>        virtual terminal to take over, default /dev/tty1
   --no-vt            do not switch to KD_GRAPHICS (debugging)
   --seconds <n>      exit after n seconds (smoke test)
+  --renderer MODE    auto (default) | gpu | software
+  --gpu-probe        probe EGL/GBM on the DRM node, print the driver and exit
+  --no-login         skip the login prompt when started as root (debugging)
+
+Capture:
+  --screenshot <png> save one frame and exit
+  --screenshot-delay <s>  seconds to wait before the screenshot (default 5)
+  --record <mp4>     record the composited desktop with ffmpeg while running
+  --record-fps <n>   recording frame rate (default 30)
 
 Configuration:
   --print-settings   print the settings file path and contents
   --set key=value    update one or more settings and exit
                      keys: fps_cap idle_fps sound sound_pack terminal_bg
                            terminal_alpha terminal_external wallpaper
-                           lock_on_start keyboard ui_scale accent dock pinned
+                           window_effects lock_on_start keyboard ui_scale
+                           accent dock pinned
   --version, -V      print the version
   --help, -h         print this help
 ";
@@ -59,6 +73,39 @@ fn handle_cli() -> Option<i32> {
         println!("{}", Settings::path().display());
         print!("{}", Settings::load().render());
         return Some(0);
+    }
+    if has("--gpu-probe") {
+        let mut card = String::from("/dev/dri/card0");
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if arg == "--card"
+                && let Some(value) = rest.next()
+            {
+                card = value.clone();
+            }
+        }
+        match gl::probe(&card) {
+            Ok(info) => {
+                println!("[gpu-probe] card: {card}");
+                println!("[gpu-probe] vendor: {}", info.vendor);
+                println!("[gpu-probe] renderer: {}", info.renderer);
+                println!("[gpu-probe] version: {}", info.version);
+                println!(
+                    "[gpu-probe] auto renderer: {}",
+                    if info.is_software() {
+                        "software (GL driver is a CPU fallback)"
+                    } else {
+                        "gpu"
+                    }
+                );
+                return Some(0);
+            }
+            Err(err) => {
+                eprintln!("[gpu-probe] EGL/GBM unavailable on {card}: {err:#}");
+                eprintln!("[gpu-probe] auto renderer: software");
+                return Some(1);
+            }
+        }
     }
     if let Some(index) = args.iter().position(|arg| arg == "--set") {
         let mut pairs: Vec<(String, String)> = Vec::new();
@@ -91,6 +138,12 @@ struct Args {
     card: String,
     vt: Option<String>,
     seconds: u64,
+    renderer: String,
+    screenshot: Option<String>,
+    screenshot_delay: f32,
+    record: Option<String>,
+    record_fps: u32,
+    no_login: bool,
 }
 
 fn parse_args() -> Args {
@@ -98,6 +151,12 @@ fn parse_args() -> Args {
         card: "/dev/dri/card0".to_string(),
         vt: Some("/dev/tty1".to_string()),
         seconds: 0,
+        renderer: String::from("auto"),
+        screenshot: None,
+        screenshot_delay: 5.0,
+        record: None,
+        record_fps: 30,
+        no_login: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -114,10 +173,76 @@ fn parse_args() -> Args {
                     args.seconds = value.parse().unwrap_or(0);
                 }
             }
+            "--renderer" => {
+                if let Some(value) = it.next() {
+                    args.renderer = value;
+                }
+            }
+            "--screenshot" => args.screenshot = it.next(),
+            "--screenshot-delay" => {
+                if let Some(value) = it.next() {
+                    args.screenshot_delay = value.parse().unwrap_or(5.0);
+                }
+            }
+            "--record" => args.record = it.next(),
+            "--record-fps" => {
+                if let Some(value) = it.next() {
+                    args.record_fps = value.parse().unwrap_or(30);
+                }
+            }
+            "--no-login" => args.no_login = true,
             other => eprintln!("unknown argument: {other}"),
         }
     }
     args
+}
+
+/// Picks the rendering backend: `auto` prefers the GPU unless EGL reports a
+/// CPU fallback driver (llvmpipe/swrast), where the software rasterizer is
+/// faster; `gpu` forces GL and falls back to software only on failure.
+fn build_renderer(args: &Args, width: usize, height: usize) -> Renderer {
+    let software = || Renderer::Software(SoftwareRenderer::new(width, height));
+    match args.renderer.as_str() {
+        "software" => {
+            println!("[renderer] software (requested)");
+            software()
+        }
+        "gpu" => match GpuRenderer::new(&args.card, width, height) {
+            Ok(renderer) => {
+                let info = renderer.info();
+                println!(
+                    "[renderer] gpu: {} ({}, {})",
+                    info.renderer, info.vendor, info.version
+                );
+                Renderer::Gpu(Box::new(renderer))
+            }
+            Err(err) => {
+                eprintln!("[renderer] gpu unavailable: {err:#}; falling back to software");
+                software()
+            }
+        },
+        _ => match GpuRenderer::new(&args.card, width, height) {
+            Ok(renderer) if !renderer.info().is_software() => {
+                let info = renderer.info();
+                println!(
+                    "[renderer] gpu: {} ({}, {})",
+                    info.renderer, info.vendor, info.version
+                );
+                Renderer::Gpu(Box::new(renderer))
+            }
+            Ok(renderer) => {
+                println!(
+                    "[renderer] GL driver is a CPU fallback ({}); using software rasterizer",
+                    renderer.info().renderer
+                );
+                software()
+            }
+            Err(err) => {
+                eprintln!("[renderer] gpu unavailable: {err:#}; using software rasterizer");
+                software()
+            }
+        },
+    }
 }
 
 fn main() -> Result<()> {
@@ -198,7 +323,27 @@ fn main() -> Result<()> {
         width, height, pitch, connector_name
     );
 
-    let mut renderer = SoftwareRenderer::new(width as usize, height as usize);
+    let mut renderer = build_renderer(&args, width as usize, height as usize);
+    println!("[renderer] active: {}", renderer.backend());
+    let mut recorder = match &args.record {
+        Some(path) => {
+            match Recorder::start(std::path::Path::new(path), width, height, args.record_fps) {
+                Ok(recorder) => {
+                    println!("[record] {} @ {} fps", path, args.record_fps);
+                    Some(recorder)
+                }
+                Err(err) => {
+                    eprintln!("[record] {err:#}");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let screenshot_at = args
+        .screenshot
+        .as_ref()
+        .map(|_| Duration::from_secs_f32(args.screenshot_delay.max(0.0)));
     let ctx = egui::Context::default();
     ctx.set_pixels_per_point(1.0);
     ctx.set_visuals(egui::Visuals::dark());
@@ -211,7 +356,7 @@ fn main() -> Result<()> {
 
     let start = Instant::now();
     let mut next_frame = Instant::now();
-    let mut hud = Hud::new();
+    let mut hud = Hud::new(args.no_login);
     let vt_controller = VtController::new().ok();
     let my_vt = args
         .vt
@@ -330,7 +475,11 @@ fn main() -> Result<()> {
         let mut primitives = ctx.tessellate(output.shapes, scale);
         renderer.set_pixels_per_point(scale);
         renderer.paint(&mut primitives, egui::Color32::from_rgb(4, 7, 10));
-        let presented = disp.present_argb(renderer.pixels());
+        let frame = renderer.pixels();
+        if let Some(rec) = recorder.as_mut() {
+            rec.push(frame);
+        }
+        let presented = disp.present_argb(frame);
 
         if let Err(err) = presented {
             if logind.is_some() {
@@ -346,6 +495,72 @@ fn main() -> Result<()> {
             }
         }
 
+        if hud.take_record_toggle() {
+            if let Some(rec) = recorder.take() {
+                let frames = rec.frames();
+                match rec.stop() {
+                    Ok(path) => {
+                        hud.set_recording(false);
+                        hud.notify(
+                            "CAPTURE",
+                            &pick(
+                                format!("录制完成 → {}（{frames} 帧）", path.display()),
+                                format!("Recorded → {} ({frames} frames)", path.display()),
+                            ),
+                            THEME.accent,
+                        );
+                    }
+                    Err(err) => {
+                        hud.set_recording(false);
+                        hud.notify("CAPTURE", &format!("录制失败: {err:#}"), THEME.danger);
+                    }
+                }
+            } else {
+                let path = capture::default_recording_path();
+                match Recorder::start(&path, width, height, args.record_fps) {
+                    Ok(rec) => {
+                        recorder = Some(rec);
+                        hud.set_recording(true);
+                        hud.notify(
+                            "CAPTURE",
+                            &pick(
+                                format!("开始录制 → {}", path.display()),
+                                format!("Recording → {}", path.display()),
+                            ),
+                            THEME.accent,
+                        );
+                    }
+                    Err(err) => {
+                        hud.notify("CAPTURE", &format!("无法录制: {err:#}"), THEME.danger);
+                    }
+                }
+            }
+        }
+        if hud.take_screenshot_request() {
+            let path = capture::default_screenshot_path();
+            match capture::save_png(&path, width, height, frame) {
+                Ok(()) => hud.notify(
+                    "CAPTURE",
+                    &pick(
+                        format!("截图已保存 → {}", path.display()),
+                        format!("Screenshot saved → {}", path.display()),
+                    ),
+                    THEME.accent,
+                ),
+                Err(err) => hud.notify("CAPTURE", &format!("截图失败: {err:#}"), THEME.danger),
+            }
+        }
+
+        if let (Some(path), Some(at)) = (&args.screenshot, screenshot_at)
+            && start.elapsed() >= at
+        {
+            match capture::save_png(std::path::Path::new(path), width, height, frame) {
+                Ok(()) => println!("[capture] wrote {path}"),
+                Err(err) => eprintln!("[capture] {err:#}"),
+            }
+            break;
+        }
+
         // Frame budget follows the settings panel: interactive states use the
         // configured cap, the idle desktop a lower rate to save CPU.
         let frame_budget = hud.frame_budget();
@@ -358,6 +573,17 @@ fn main() -> Result<()> {
         }
     }
 
+    if let Some(rec) = recorder.take() {
+        let frames = rec.frames();
+        let dropped = rec.dropped();
+        match rec.stop() {
+            Ok(path) => println!(
+                "[record] wrote {} ({frames} frames, {dropped} dropped)",
+                path.display()
+            ),
+            Err(err) => eprintln!("[record] {err:#}"),
+        }
+    }
     println!("[kms] released after {:?}", start.elapsed());
     Ok(())
 }

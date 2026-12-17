@@ -74,6 +74,8 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | 单独按下并松开 `Super` | 打开/关闭开始菜单 |
 | `Super + A` | 立即锁屏 |
 | `Super + K` | 打开/关闭设置面板 |
+| `Super + R` | 开始 / 停止 ffmpeg 录屏（保存到 `~/Videos/blackk-ui-<时间>.mp4`） |
+| `PrintScreen` | 保存截图到 `~/Pictures/blackk-ui-<时间>.png` |
 | `Esc` | 关闭当前浮层（开始菜单 / 托盘 / WiFi / 通知 / 任务管理器 / 电源菜单 / 威胁地图） |
 
 开始菜单中可直接打字过滤应用，`Enter` 启动第一项；滚轮滚动列表，点击应用直接启动。
@@ -133,8 +135,8 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - **固定应用**：三列可滚动网格，勾选要固定到状态栏的应用。
 
 ### 会话
-- **启动时锁定桌面**：开机自动进入锁屏。
-- **立即锁定**：直接锁屏。
+- **启动时锁定桌面**：开机自动进入登录界面。
+- **立即锁定**：直接回到登录界面。
 
 ### 外观
 - **强调色**：绿色 / 青色 / 蓝色 / 琥珀 / 品红（整机面板、光标、图表同步变化）。
@@ -166,11 +168,12 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - **数据模式**：程序每 20 秒尝试通过 `curl` 拉取 Radware 公开接口；成功时标记 `LIVE`，否则使用本地模拟攻击流并标记 `SIMULATED · OFFLINE`（模拟数据仅用于视觉演示）。
 - `Esc` 或右上角 `✕` 关闭。
 
-## 9. 锁屏
+## 9. 登录界面
 
-- 通过 `Super + A`、状态栏锁按钮或设置“立即锁定”进入。
-- 输入系统登录密码，按 `Enter` 或点击 `UNLOCK` 解锁；密码由 PAM 验证，失败会提示。
-- 锁屏期间输入会被捕获，不会传给底层应用。
+- 以 root 运行服务时，开机进入系统登录界面（display-manager 风格）；`Super + A`、状态栏锁按钮或设置“立即锁定”也会回到登录界面。
+- 支持任意本地账号：`Tab` / 点击切换“用户名 / 密码”，`Esc` 清空当前字段，`Enter` 登录；用户名默认填入 `BLACKK_DEFAULT_USER`（或第一个普通用户），也可以改成 `root` 或其他普通用户。
+- 密码由 PAM（`login` / `su`）验证，失败会提示“密码错误”并累计次数；会话期间输入会被捕获，不会传给底层应用。
+- 登录成功后，HUD 重新加载该用户的设置、壁纸、文件与应用列表；之后启动的终端（`su -l`）、图形应用与文件打开器都以该用户身份运行。切换到 root 时直接以 root 身份运行。`--no-login` 可在调试时跳过登录界面。
 
 ## 10. 配置文件
 
@@ -196,6 +199,7 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | `terminal_external` | 终端类应用改用外部终端 | `true` / `false` |
 | `terminal_bg` | 内置终端背景 | `默认` / `纯黑` / `磨砂` / `壁纸` |
 | `terminal_alpha` | 内置终端壁纸透明度（5–100，%） | `40` |
+| `window_effects` | 窗口圆角、投影与开启动画 | `true` / `false` |
 | `ui_scale` | 界面缩放 | `自动` / `100%` / `125%` / `150%` / `200%` |
 
 其他目录：

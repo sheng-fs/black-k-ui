@@ -1,6 +1,8 @@
 pub mod apps;
 pub mod auth;
+pub mod capture;
 pub mod display;
+pub mod gl;
 pub mod input;
 pub mod location;
 pub mod netmon;

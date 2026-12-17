@@ -38,7 +38,19 @@ impl Terminal {
             .ok()?;
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| String::from("/bin/bash"));
-        let mut command = CommandBuilder::new(shell);
+        // When the HUD runs as root for a logged-in account, start the shell
+        // through `su` so the interactive session belongs to that user.
+        let mut command = match crate::services::auth::child_identity() {
+            Some(_) => {
+                let user = crate::services::auth::session_user()
+                    .map(|user| user.name)
+                    .unwrap_or_else(|| String::from("root"));
+                let mut command = CommandBuilder::new("/bin/su");
+                command.args(["-l", "-s", &shell, &user]);
+                command
+            }
+            None => CommandBuilder::new(shell),
+        };
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
         command.cwd(home_dir());

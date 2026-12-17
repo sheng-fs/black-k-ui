@@ -43,10 +43,10 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | :--- | :--- |
 | Language | **Rust** (edition 2024) |
 | UI & layout | **egui** — used as a painter/layout layer only, no OpenGL backend |
-| Rendering | **Custom CPU rasterizer** (`src/ui/render/software.rs`): texture atlas, triangle rasterization, alpha blending |
-| Display | **DRM/KMS dumb buffers** (XRGB8888), no GBM/EGL |
+| Rendering | **Custom CPU rasterizer** (`src/ui/render/software.rs`) or **EGL/GLES3 GPU renderer** (`src/ui/render/gpu.rs`, loaded at runtime with `dlopen`), auto-selected with fallback |
+| Display | **DRM/KMS dumb buffers** (XRGB8888); the GPU backend renders to an FBO and presents through the same output |
 | Session & device access | **systemd-logind** over D-Bus (`TakeDevice`, pause/resume on VT switch) |
-| Compositor | **Wayland server + Xwayland + openbox + xcompmgr** built into the process |
+| Compositor | **Wayland server + Xwayland + openbox + xcompmgr** built into the process; window chrome with rounded corners, drop shadows and open animations |
 | Terminal | **portable-pty + vte** with a custom screen buffer |
 | Metrics | **sysinfo** + `/proc` (`cpu`, memory, load, processes, sockets) |
 | Audio | Procedurally generated **WAV** + `pw-play` / `paplay` / `aplay` / `ffplay` / `mpv` |
@@ -67,9 +67,10 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | Power menu | Suspend / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |
 | Threat map | Click the globe for a Robinson-projection world map with meteor-style DDoS attacks; falls back to simulated data offline |
 | Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs. Console apps (`Terminal=true`) launched from the menu run in this shell |
-| X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close |
-| Settings | Up to 240 FPS, status-bar layout, lock screen, terminal background & external-terminal switch, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), cursor, key effects, sound, UI scale |
-| Lock screen | PAM-based system password, optional lock on startup |
+| X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close; rounded corners, shadows and open animation |
+| Capture | Screenshots with `PrintScreen` and ffmpeg recording with `Super+R` (REC badge in the top bar), plus `--screenshot` / `--record` CLI flags |
+| Settings | Up to 240 FPS, window effects on/off, status-bar layout, lock screen, terminal background & external-terminal switch, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), cursor, key effects, sound, UI scale |
+| Login screen | PAM authentication for any system account (root or regular users), editable username + password, `Super+L` to lock; terminals, apps and file browsers run as the signed-in user |
 | i18n | UI follows the system locale (`zh*` → Chinese, otherwise English) |
 
 ---
@@ -103,8 +104,8 @@ Requires Rust 1.85+ (edition 2024).
 ### Install from the release tarball
 
 ```bash
-tar xzf blackk-ui-0.2.0-x86_64-linux.tar.gz
-cd blackk-ui-0.2.0-x86_64-linux
+tar xzf blackk-ui-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+cd blackk-ui-0.3.0-x86_64-unknown-linux-gnu
 sudo ./install.sh --user "$USER"
 ```
 
@@ -130,8 +131,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now blackk-ui
 ```
 
-The unit runs as user `kali` on `tty1`. Adjust `User` / `Group` / `ExecStart` in
-`packaging/blackk-ui.service` for other distributions.
+The unit runs as `root` on `tty1` because the login screen authenticates any
+system account through PAM and launches desktop applications, terminals and
+file openers as the account you sign in with. `Environment=BLACKK_DEFAULT_USER`
+selects the account pre-filled on the login screen; adjust `ExecStart` /
+`TTYPath` for other distributions.
 
 ### Run manually
 
@@ -145,6 +149,11 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | `--vt <path>` | Virtual terminal to take over, default `/dev/tty1` |
 | `--no-vt` | Do not switch to `KD_GRAPHICS` (debugging) |
 | `--seconds <n>` | Exit after n seconds (smoke test) |
+| `--renderer auto\|gpu\|software` | Pick the rendering backend (`auto` prefers the GPU and falls back to software) |
+| `--gpu-probe` | Probe EGL/GBM on the DRM node, print the driver and exit |
+| `--no-login` | Skip the login prompt when started as root (debugging) |
+| `--screenshot <png>` | Save one composited frame and exit (`--screenshot-delay <s>`, default 5) |
+| `--record <mp4>` / `--record-fps <n>` | Record the desktop with ffmpeg while running |
 
 Optional runtime dependencies (features degrade gracefully when missing):
 

@@ -12,6 +12,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Additional UI translations and fonts
 - More theme presets
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- **GPU renderer** (`src/ui/render/gpu.rs` + `src/services/gl.rs`): EGL/GLES3
+  backend that uploads egui meshes and textures to the GPU and renders into an
+  offscreen framebuffer, then reads the frame back for KMS, screenshots and
+  recording. EGL/GLES/GBM are resolved at runtime with `dlopen` (no headers or
+  development packages needed) and the DRM fd is opened independently, so VT
+  pause/resume does not invalidate the GL context.
+  - `--renderer auto|gpu|software`: `auto` prefers the GPU, but falls back to
+    the software rasterizer when the driver is a CPU fallback
+    (llvmpipe/softpipe/swrast) or EGL initialisation fails; `gpu` forces GL.
+  - `--gpu-probe`: probes EGL/GBM on the DRM node, prints vendor / renderer /
+    version and the backend `auto` would pick.
+- **Window compositor effects** (toggle in Settings → Performance or
+  `window_effects=false`): rounded window frames and content corners, layered
+  drop shadows, and a scale/slide open animation for new windows. Implemented
+  at the egui layer + alpha masking of the window texture, so both renderers
+  get identical results.
+- **Capture pipeline** (`src/services/capture/`):
+  - `PrintScreen` saves a PNG to `~/Pictures/blackk-ui-<stamp>.png`;
+    `--screenshot <png>` with `--screenshot-delay <s>` captures from the CLI.
+  - `Super+R` toggles ffmpeg recording (`libx264`, `~/Videos/blackk-ui-<stamp>.mp4`)
+    with a blinking REC elapsed badge in the top bar; `--record <mp4>` and
+    `--record-fps <n>` do the same from the CLI. A bounded channel drops frames
+    when ffmpeg falls behind.
+- **System login screen**: the old single-password lock is now a display-manager
+  style login. Username and password fields (`Tab` / click to switch, `Esc`
+  clears the field, `Enter` signs in), PAM authentication (`login`/`su`) for any
+  local account including root, `Super+L`/`Super+A` to lock.
+  - The systemd unit runs as `root` (greeter); `BLACKK_DEFAULT_USER` selects
+    the pre-filled account. After sign-in the HUD reloads that user's settings,
+    wallpaper, files and apps, and desktop children (apps, terminal via
+    `su -l`, file openers) drop to the signed-in account via
+    `setgroups/setgid/setuid` in `pre_exec`.
+  - `--no-login` skips the prompt for debugging; `home_dir()` now honours
+    `$HOME` so `/root` and other homes work.
+
+### Changed
+
+- Status bar session label now shows the signed-in user's initial.
+- Settings → Performance gains the window-effects switch and updated hint.
+- `blackk-ui --set window_effects=true|false` added to the CLI keys.
+
 ## [0.2.2] - 2026-12-17
 
 ### Added
@@ -134,7 +179,8 @@ Initial public release.
 - Child processes drop inherited capabilities before spawning (bubblewrap
   compatibility and least privilege).
 
-[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.3.0
 [0.2.2]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.2
 [0.2.1]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.1
 [0.2.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.0

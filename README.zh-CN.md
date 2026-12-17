@@ -42,10 +42,10 @@
 | :--- | :--- |
 | 语言 | **Rust**（edition 2024） |
 | UI 与布局 | **egui** —— 只作为绘制/布局层，不启用 OpenGL 后端 |
-| 渲染 | **自研 CPU 光栅化器**（`src/ui/render/software.rs`）：纹理图集、三角形扫描线、alpha 混合 |
-| 显示 | **DRM/KMS dumb buffer**（XRGB8888），无 GBM/EGL |
+| 渲染 | **自研 CPU 光栅化器**（`src/ui/render/software.rs`），或 **EGL/GLES3 GPU 渲染器**（`src/ui/render/gpu.rs`，运行时 `dlopen`，自动选择并支持回退） |
+| 显示 | **DRM/KMS dumb buffer**（XRGB8888）；GPU 后端先渲染到 FBO，再经同一输出上屏 |
 | 会话与设备 | **systemd-logind** D-Bus（`TakeDevice`，VT 切换时暂停/恢复） |
-| 合成器 | 进程内置 **Wayland server + Xwayland + openbox + xcompmgr** |
+| 合成器 | 进程内置 **Wayland server + Xwayland + openbox + xcompmgr**；应用窗口带圆角、投影与开启动画 |
 | 终端 | **portable-pty + vte**，自研屏幕缓冲区 |
 | 指标采集 | **sysinfo** + `/proc`（CPU、内存、负载、进程、套接字） |
 | 音效 | 程序化生成 **WAV** + `pw-play` / `paplay` / `aplay` / `ffplay` / `mpv` |
@@ -66,9 +66,10 @@
 | 电源菜单 | 挂起 / 重启 / 关机 / 注销 / 取消，重启与关机带二次确认；电源按钮固定最右侧 |
 | 威胁地图 | 点地球仪打开 Robinson 投影世界地图，流星式 DDoS 攻击；离线自动降级为模拟数据 |
 | 终端 | 真实 PTY + `vte`，兼容 `fastfetch`、`htop` 等 ANSI 程序；菜单里的命令行应用（`Terminal=true`）直接在这个终端里运行 |
-| X11 应用 | 内置合成器 + Xwayland + openbox；拖动、边缘缩放、最小化 / 最大化 / 关闭 |
-| 设置 | 最高 240 FPS、状态栏布局、锁屏、终端背景与外部终端开关、强调色、壁纸（可添加，支持 PNG/JPG/WEBP/BMP/GIF）、光标、按键动效、音效、界面缩放 |
-| 锁屏 | PAM 校验系统密码，支持开机自动锁定 |
+| X11 应用 | 内置合成器 + Xwayland + openbox；拖动、边缘缩放、最小化 / 最大化 / 关闭；圆角、投影与开启动画 |
+| 抓屏与录制 | `PrintScreen` 截图、`Super+R` 调 ffmpeg 录屏（顶栏 REC 指示），也支持命令行 `--screenshot` / `--record` |
+| 设置 | 最高 240 FPS、窗口特效开关、状态栏布局、锁屏、终端背景与外部终端开关、强调色、壁纸（可添加，支持 PNG/JPG/WEBP/BMP/GIF）、光标、按键动效、音效、界面缩放 |
+| 登录界面 | PAM 认证任意系统账号（root 或普通用户），可编辑用户名与密码，`Super+L` 锁定；登录后终端、应用与文件浏览器都以该用户身份运行 |
 | 国际化 | 界面跟随系统 locale（`zh*` → 中文，其余英文） |
 
 ---
@@ -102,8 +103,8 @@ cargo build --release
 ### 从发布包安装
 
 ```bash
-tar xzf blackk-ui-0.2.0-x86_64-linux.tar.gz
-cd blackk-ui-0.2.0-x86_64-linux
+tar xzf blackk-ui-0.3.0-x86_64-unknown-linux-gnu.tar.gz
+cd blackk-ui-0.3.0-x86_64-unknown-linux-gnu
 sudo ./install.sh --user "$USER"
 ```
 
@@ -126,8 +127,9 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now blackk-ui
 ```
 
-服务单元默认以 `kali` 用户运行、占用 `tty1`；其他发行版/用户请修改
-`packaging/blackk-ui.service` 中的 `User` / `Group` / `ExecStart`。
+服务单元以 `root` 运行在 `tty1`：登录界面通过 PAM 验证任意系统账号，并以
+登录用户的身份启动终端、应用和文件打开器。`Environment=BLACKK_DEFAULT_USER`
+决定登录界面预填的账号；其他发行版可调整 `ExecStart` / `TTYPath`。
 
 ### 手动运行
 
@@ -141,6 +143,11 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | `--vt <path>` | 接管的虚拟终端，默认 `/dev/tty1` |
 | `--no-vt` | 不切换 `KD_GRAPHICS`（调试用） |
 | `--seconds <n>` | 运行 n 秒后自动退出（冒烟测试） |
+| `--renderer auto\|gpu\|software` | 选择渲染后端（`auto` 优先 GPU，失败回退软件） |
+| `--gpu-probe` | 探测 DRM 节点上的 EGL/GBM，打印驱动信息后退出 |
+| `--no-login` | 以 root 启动时跳过登录界面（调试用） |
+| `--screenshot <png>` | 保存一帧合成画面后退出（`--screenshot-delay <s>`，默认 5） |
+| `--record <mp4>` / `--record-fps <n>` | 运行期间用 ffmpeg 录制桌面 |
 
 可选运行依赖（缺失时对应功能降级，不影响桌面启动）：
 
@@ -150,7 +157,8 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - `xfce4-taskmanager` / `gnome-system-monitor` —— 系统任务管理器
 - `curl` —— 在线威胁源
 - `pw-play` / `paplay` / `aplay` / `ffplay` / `mpv` / `play` —— UI 音效
-- `libpam.so.0` —— 锁屏密码验证
+- `ffmpeg` —— 录屏（`Super+R` / `--record`）
+- `libpam.so.0` —— 登录界面密码验证
 - systemd-logind —— DRM 授权、VT 切换、会话暂停/恢复
 
 ---

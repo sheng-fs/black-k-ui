@@ -114,6 +114,7 @@ fn spawn_program(program: &str, args: &[String]) -> std::io::Result<std::process
         .env("QT_QPA_PLATFORM", "xcb")
         .env("GTK_THEME", "Adwaita:dark")
         .env("QT_STYLE_OVERRIDE", "Adwaita-Dark");
+    apply_child_identity(&mut command);
     prepare_child(&mut command);
     let stderr = std::fs::OpenOptions::new()
         .create(true)
@@ -122,6 +123,36 @@ fn spawn_program(program: &str, args: &[String]) -> std::io::Result<std::process
         .ok();
     command.stderr(stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
     command.spawn()
+}
+
+/// Spawns a detached helper (e.g. `xdg-open`) with the session credentials.
+pub fn spawn_detached(program: &str, args: &[String]) -> std::io::Result<std::process::Child> {
+    spawn_program(program, args)
+}
+
+/// Drops the child to the logged-in desktop account when the HUD runs as root.
+///
+/// Registered before [`prepare_child`] so privileges are dropped while the
+/// capability-pruning closure still runs with the right ordering.
+fn apply_child_identity(command: &mut Command) {
+    let Some((uid, gid, groups)) = crate::services::auth::child_identity() else {
+        return;
+    };
+    let groups: Vec<libc::gid_t> = groups.iter().map(|group| *group as libc::gid_t).collect();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setgroups(groups.len(), groups.as_ptr()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setgid(gid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::setuid(uid) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 /// Opens `argv` in the first installed GUI terminal; `false` when none exists.

@@ -1,12 +1,12 @@
-//! Password verification through PAM.
+//! System accounts, PAM verification and per-login child credentials.
 //!
 //! `libpam` is resolved at runtime with `dlopen`, so the HUD runs even when
 //! the library is missing. `verify` blocks (it talks to PAM helpers), so the
-//! lock screen calls it from a worker thread.
+//! login screen calls it from a worker thread.
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 const PAM_SUCCESS: c_int = 0;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
@@ -137,9 +137,170 @@ pub fn verify(user: &str, password: &str) -> Result<(), String> {
     Err(tr("认证服务不可用", "Authentication service unavailable").to_string())
 }
 
-/// Login name of the running user (shown on the lock screen).
+/// Login name of the running user.
 pub fn current_user() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
         .unwrap_or_else(|_| String::from("kali"))
+}
+
+/// True when the HUD itself runs with root privileges (the systemd greeter).
+pub fn is_root() -> bool {
+    unsafe { libc::getuid() == 0 }
+}
+
+/// One account from `/etc/passwd` plus its supplementary groups.
+#[derive(Clone, Debug)]
+pub struct UserRecord {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub shell: String,
+    pub groups: Vec<u32>,
+}
+
+/// Looks up a local account in `/etc/passwd`.
+pub fn lookup_user(name: &str) -> Option<UserRecord> {
+    if name.is_empty() || name.contains(':') || name.contains('\n') {
+        return None;
+    }
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut parts = line.split(':');
+        let (Some(user), Some(_), Some(uid), Some(gid), Some(_), Some(home), Some(shell)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if user != name {
+            continue;
+        }
+        let uid = uid.parse::<u32>().ok()?;
+        let gid = gid.parse::<u32>().ok()?;
+        let shell = if shell.is_empty() { "/bin/sh" } else { shell };
+        let mut groups = vec![gid];
+        if let Ok(group_file) = std::fs::read_to_string("/etc/group") {
+            for group in group_file.lines() {
+                let mut fields = group.split(':');
+                let (Some(_), Some(_), Some(group_gid), Some(members)) =
+                    (fields.next(), fields.next(), fields.next(), fields.next())
+                else {
+                    continue;
+                };
+                if members.split(',').any(|member| member == name)
+                    && let Ok(group_gid) = group_gid.parse::<u32>()
+                    && !groups.contains(&group_gid)
+                {
+                    groups.push(group_gid);
+                }
+            }
+        }
+        return Some(UserRecord {
+            name: user.to_string(),
+            uid,
+            gid,
+            home: if home.is_empty() {
+                String::from("/")
+            } else {
+                home.to_string()
+            },
+            shell: shell.to_string(),
+            groups,
+        });
+    }
+    None
+}
+
+/// Account pre-filled on the login screen: `BLACKK_DEFAULT_USER`, otherwise
+/// the first regular account, otherwise the current user.
+pub fn default_login_user() -> String {
+    if let Ok(user) = std::env::var("BLACKK_DEFAULT_USER") {
+        let user = user.trim();
+        if !user.is_empty() {
+            return user.to_string();
+        }
+    }
+    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+        for line in passwd.lines() {
+            let mut parts = line.split(':');
+            let (Some(name), Some(_), Some(uid)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if let Ok(uid) = uid.parse::<u32>()
+                && (1000..60000).contains(&uid)
+            {
+                return name.to_string();
+            }
+        }
+    }
+    current_user()
+}
+
+/// Account currently owning the desktop session (set after a successful login).
+static SESSION_USER: Mutex<Option<UserRecord>> = Mutex::new(None);
+
+pub fn session_user() -> Option<UserRecord> {
+    SESSION_USER.lock().ok().and_then(|user| user.clone())
+}
+
+pub fn set_session_user(user: Option<UserRecord>) {
+    if let Ok(mut slot) = SESSION_USER.lock() {
+        *slot = user;
+    }
+}
+
+/// Credentials applied to desktop children launched by the root HUD.
+static CHILD_IDENTITY: Mutex<Option<(u32, u32, Vec<u32>)>> = Mutex::new(None);
+
+pub fn set_child_identity(identity: Option<(u32, u32, Vec<u32>)>) {
+    if let Ok(mut slot) = CHILD_IDENTITY.lock() {
+        *slot = identity;
+    }
+}
+
+pub fn child_identity() -> Option<(u32, u32, Vec<u32>)> {
+    CHILD_IDENTITY.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Validates an account and prepares child-process credentials for it.
+pub fn switch_session(user: &str) -> Result<UserRecord, String> {
+    use crate::app::i18n::pick;
+
+    let record = lookup_user(user).ok_or_else(|| {
+        pick(
+            format!("用户不存在: {user}"),
+            format!("No such user: {user}"),
+        )
+    })?;
+    if record.uid == 0 {
+        set_child_identity(None);
+    } else {
+        ensure_runtime_dir(&record);
+        set_child_identity(Some((record.uid, record.gid, record.groups.clone())));
+    }
+    Ok(record)
+}
+
+/// Creates `/run/user/<uid>` when missing so user daemons can reach it.
+fn ensure_runtime_dir(user: &UserRecord) {
+    let path = format!("/run/user/{}", user.uid);
+    if std::path::Path::new(&path).exists() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(&path);
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    if let Ok(c_path) = CString::new(path) {
+        unsafe {
+            libc::chown(c_path.as_ptr(), user.uid, user.gid);
+        }
+    }
 }

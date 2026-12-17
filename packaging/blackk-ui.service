@@ -13,8 +13,12 @@ TTYReset=no
 StandardInput=tty
 StandardOutput=journal
 StandardError=journal
-User=kali
-Group=kali
+# The HUD runs as root so the login screen can authenticate any local account
+# through PAM (including root) and launch desktop children as that user; it is
+# a greeter plus session manager in one process.
+User=root
+Group=root
+Environment=BLACKK_DEFAULT_USER=kali
 SupplementaryGroups=video input tty
 # Opens a real logind session on tty1 so the compositor can TakeControl and
 # receive TakeDevice/PauseDevice events instead of needing CAP_SYS_ADMIN.
