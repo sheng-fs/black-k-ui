@@ -22,7 +22,7 @@ use crate::modules::terminal::Terminal;
 use crate::modules::threatmap::{MapHits, draw_threat_map};
 use crate::services::apps::{
     AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, is_wallpaper_image,
-    load_icon, load_wallpaper, spawn_in_terminal,
+    load_icon, load_thumbnail, load_wallpaper, spawn_in_terminal,
 };
 use crate::services::auth;
 use crate::services::input::{Input, InputEvent};
@@ -89,6 +89,8 @@ enum SettingAction {
     TerminalExternal(bool),
     /// Terminal background: 0 default, 1 black, 2 frosted, 3 wallpaper.
     TerminalBg(u8),
+    /// Built-in terminal wallpaper transparency in percent (5–100).
+    TerminalAlpha(u8),
     Close,
 }
 
@@ -583,6 +585,10 @@ pub struct Hud {
     wallpapers: Vec<PathBuf>,
     /// Modal wallpaper browser opened from Settings → Appearance.
     wallpaper_picker: Option<WallpaperPicker>,
+    /// Small preview textures keyed by wallpaper path (`None` = unreadable).
+    wallpaper_thumbs: HashMap<PathBuf, Option<(TextureHandle, egui::Vec2)>>,
+    /// How many thumbnails may still be decoded during the current frame.
+    thumb_budget: u8,
     lock: LockScreen,
     lock_field: Rect,
     lock_unlock: Rect,
@@ -750,6 +756,8 @@ impl Hud {
             wallpaper_path,
             wallpapers: Vec::new(),
             wallpaper_picker: None,
+            wallpaper_thumbs: HashMap::new(),
+            thumb_budget: 3,
             lock_field: Rect::NOTHING,
             lock_unlock: Rect::NOTHING,
             lock_since: -10.0,
@@ -828,6 +836,32 @@ impl Hud {
         self.settings.save();
         self.refresh_wallpapers();
         self.notify(tr("壁纸已应用", "WALLPAPER APPLIED"), &name, THEME.accent);
+    }
+
+    /// Cached preview texture for a wallpaper, decoded lazily on demand.
+    fn wallpaper_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
+        if let Some(cached) = self.wallpaper_thumbs.get(path) {
+            return cached.as_ref().map(|(tex, size)| (tex.id(), *size));
+        }
+        if self.thumb_budget == 0 {
+            return None;
+        }
+        if self.wallpaper_thumbs.len() > 96 {
+            self.wallpaper_thumbs.clear();
+        }
+        self.thumb_budget -= 1;
+        let texture = load_thumbnail(path, 160, 100).map(|(width, height, pixels)| {
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
+            let handle = ctx.load_texture("wallpaper-thumb", image, egui::TextureOptions::LINEAR);
+            (handle, vec2(width as f32, height as f32))
+        });
+        let result = texture.as_ref().map(|(tex, size)| (tex.id(), *size));
+        self.wallpaper_thumbs.insert(path.to_path_buf(), texture);
+        result
     }
 
     fn refresh_files(&mut self) {
@@ -1365,6 +1399,7 @@ impl Hud {
         let ctx = ui.ctx().clone();
         self.ensure_app_icons(&ctx);
         self.ensure_wallpaper(&ctx);
+        self.thumb_budget = 3;
 
         // Desktop wallpaper sits under every HUD panel; a black veil keeps the
         // panel text readable on bright images.
@@ -2355,14 +2390,21 @@ impl Hud {
         false
     }
 
-    /// Background for the built-in terminal: a colour, plus the wallpaper
-    /// texture for the frosted presets.
+    /// Background for the built-in terminal: a colour veil plus the wallpaper
+    /// texture for the frosted presets. The veil opacity follows
+    /// `terminal_alpha`, so 100% shows the raw wallpaper.
     fn terminal_background(&self) -> (Color32, Option<egui::TextureId>) {
         let wallpaper = self.wallpaper.as_ref().map(|texture| texture.id());
+        let alpha = self.settings.terminal_alpha.clamp(5, 100) as f32 / 100.0;
+        // `frost` damps the wallpaper a little more than the plain preset.
+        let veil = |scale: f32| {
+            let amount = (1.0 - alpha * scale).clamp(0.0, 1.0);
+            Color32::from_rgba_unmultiplied(5, 9, 12, (255.0 * amount).round() as u8)
+        };
         match self.settings.terminal_bg.as_str() {
             "纯黑" => (Color32::from_rgb(0, 0, 0), None),
-            "磨砂" => (Color32::from_rgba_unmultiplied(5, 9, 12, 205), wallpaper),
-            "壁纸" => (Color32::from_rgba_unmultiplied(5, 9, 12, 160), wallpaper),
+            "磨砂" => (veil(0.6), wallpaper),
+            "壁纸" => (veil(1.0), wallpaper),
             _ => (Color32::from_rgb(5, 9, 12), None),
         }
     }
@@ -3154,7 +3196,8 @@ impl Hud {
             pos2(rect.max.x - 12.0, rect.max.y - 34.0),
         );
         picker.list_rect = list;
-        let row_h = 26.0;
+        let ctx = painter.ctx().clone();
+        let row_h = 32.0;
         picker.rows_visible = ((list.height() / row_h).floor() as usize).max(1);
         let max = picker.rows.len().saturating_sub(picker.rows_visible);
         picker.scroll = picker.scroll.min(max);
@@ -3190,41 +3233,70 @@ impl Hud {
             }
             let active = !row.is_dir
                 && self.wallpaper_path.as_deref() == Some(row.path.to_string_lossy().as_ref());
-            if active {
+            if active || hovered {
                 painter.rect_filled(
                     Rect::from_min_max(
                         pos2(cell.min.x, cell.min.y + 3.0),
                         pos2(cell.min.x + 2.0, cell.max.y - 3.0),
                     ),
                     0.0,
-                    THEME.accent,
+                    if active {
+                        THEME.accent
+                    } else {
+                        THEME.accent_dim
+                    },
+                );
+            }
+            // Rows show a cropped preview when one is already decoded; the
+            // thumbnail budget keeps huge folders responsive.
+            let preview = Rect::from_min_size(
+                pos2(cell.min.x + 7.0, cell.min.y + 3.0),
+                vec2(44.0, cell.height() - 6.0),
+            );
+            if row.is_dir {
+                painter.rect_stroke(
+                    preview,
+                    2.0,
+                    Stroke::new(1.0, THEME.line),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    preview.center(),
+                    Align2::CENTER_CENTER,
+                    "DIR",
+                    FontId::monospace(7.0),
+                    THEME.cyan,
+                );
+            } else if let Some((texture, size)) = self.wallpaper_thumb(&ctx, &row.path) {
+                painter.image(texture, preview, cover_uv(size, preview), Color32::WHITE);
+                painter.rect_stroke(
+                    preview,
+                    2.0,
+                    Stroke::new(1.0, if active { THEME.accent } else { THEME.line }),
+                    StrokeKind::Inside,
+                );
+            } else {
+                painter.rect_filled(preview, 2.0, THEME.panel);
+                painter.rect_stroke(
+                    preview,
+                    2.0,
+                    Stroke::new(1.0, THEME.line),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    preview.center(),
+                    Align2::CENTER_CENTER,
+                    "IMG",
+                    FontId::monospace(7.0),
+                    THEME.accent_dim,
                 );
             }
             painter.text(
-                pos2(cell.min.x + 8.0, cell.center().y),
-                Align2::LEFT_CENTER,
-                if row.is_dir { "DIR" } else { "IMG" },
-                FontId::monospace(7.5),
-                if row.is_dir {
-                    THEME.cyan
-                } else if active {
-                    THEME.accent
-                } else {
-                    THEME.accent_dim
-                },
-            );
-            painter.text(
-                pos2(cell.min.x + 40.0, cell.center().y),
+                pos2(cell.min.x + 60.0, cell.center().y),
                 Align2::LEFT_CENTER,
                 clamp_text(&row.label, ((cell.width() / 5.2) as usize).max(12)),
                 FontId::monospace(9.5),
-                if active {
-                    THEME.accent
-                } else if row.is_dir {
-                    THEME.text
-                } else {
-                    THEME.muted
-                },
+                if active { THEME.accent } else { THEME.text },
             );
             if active {
                 painter.text(
@@ -3533,10 +3605,11 @@ impl Hud {
                         ),
                     ],
                 );
+                self.setting_terminal_alpha(painter, content, 3);
                 self.setting_row(
                     painter,
                     content,
-                    3,
+                    4,
                     tr("音效风格", "SOUND STYLE"),
                     &[
                         (
@@ -3562,7 +3635,7 @@ impl Hud {
                     ],
                 );
                 let button = Rect::from_min_size(
-                    pos2(content.min.x, content.min.y + 172.0),
+                    pos2(content.min.x, content.min.y + 210.0),
                     vec2(150.0, 30.0),
                 );
                 let hovered = self.cursor.is_some_and(|cursor| button.contains(cursor));
@@ -3590,7 +3663,7 @@ impl Hud {
                 );
                 self.settings_hits.push((SettingAction::LockNow, button));
                 painter.text(
-                    pos2(content.min.x, content.min.y + 212.0),
+                    pos2(content.min.x, content.min.y + 250.0),
                     Align2::LEFT_TOP,
                     tr(
                         "锁定后需要输入当前用户密码（PAM）解锁。",
@@ -3640,8 +3713,9 @@ impl Hud {
                         .push((SettingAction::Accent(index), cell));
                 }
 
-                // Wallpaper: `无`, the images found on disk, and an explicit
-                // picker tile for anything else.
+                // Wallpaper: thumbnail tiles for `无`, the images found on
+                // disk, and a bracketed tile that opens the picker.
+                let ctx = painter.ctx().clone();
                 painter.text(
                     pos2(content.min.x, content.min.y + 42.0),
                     Align2::LEFT_TOP,
@@ -3658,7 +3732,7 @@ impl Hud {
                 );
                 let options = self.wallpapers.clone();
                 let current = self.wallpaper_path.clone();
-                let button = vec2(92.0, 24.0);
+                let tile = vec2(92.0, 30.0);
                 let grid_x = content.min.x + 66.0;
                 let grid_top = content.min.y + 36.0;
                 let per_row = 3usize;
@@ -3666,79 +3740,150 @@ impl Hud {
                 for index in 0..total {
                     let cell = Rect::from_min_size(
                         pos2(
-                            grid_x + (index % per_row) as f32 * (button.x + 6.0),
-                            grid_top + (index / per_row) as f32 * (button.y + 6.0),
+                            grid_x + (index % per_row) as f32 * (tile.x + 6.0),
+                            grid_top + (index / per_row) as f32 * (tile.y + 6.0),
                         ),
-                        button,
+                        tile,
                     );
-                    let (label, selected, action, adding) = if index == 0 {
-                        (
-                            String::from(tr("无", "NONE")),
-                            current.is_none(),
-                            SettingAction::WallpaperNone,
-                            false,
-                        )
+                    let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
+                    if index == 0 {
+                        let selected = current.is_none();
+                        painter.rect_filled(
+                            cell,
+                            4.0,
+                            if selected {
+                                THEME.accent_dim
+                            } else if hovered {
+                                THEME.panel_alt
+                            } else {
+                                THEME.panel
+                            },
+                        );
+                        painter.rect_stroke(
+                            cell,
+                            4.0,
+                            Stroke::new(
+                                if selected { 1.5 } else { 1.0 },
+                                if selected {
+                                    THEME.accent
+                                } else if hovered {
+                                    THEME.accent_dim
+                                } else {
+                                    THEME.line
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        painter.text(
+                            cell.center(),
+                            Align2::CENTER_CENTER,
+                            tr("无壁纸", "NONE"),
+                            FontId::monospace(9.0),
+                            if selected { THEME.accent } else { THEME.muted },
+                        );
+                        self.settings_hits
+                            .push((SettingAction::WallpaperNone, cell));
                     } else if index > options.len() {
-                        (
-                            String::from(tr("+ 添加壁纸", "+ ADD")),
-                            false,
-                            SettingAction::WallpaperPick,
-                            true,
-                        )
+                        painter.rect_filled(
+                            cell,
+                            4.0,
+                            if hovered {
+                                THEME.panel_alt
+                            } else {
+                                THEME.panel
+                            },
+                        );
+                        bracket_frame(
+                            painter,
+                            cell,
+                            if hovered {
+                                THEME.accent
+                            } else {
+                                THEME.accent_dim
+                            },
+                        );
+                        painter.text(
+                            pos2(cell.center().x - 28.0, cell.center().y),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            FontId::monospace(13.0),
+                            THEME.accent,
+                        );
+                        painter.text(
+                            pos2(cell.center().x + 10.0, cell.center().y),
+                            Align2::CENTER_CENTER,
+                            tr("添加壁纸", "ADD"),
+                            FontId::monospace(8.5),
+                            if hovered { THEME.accent } else { THEME.text },
+                        );
+                        self.settings_hits
+                            .push((SettingAction::WallpaperPick, cell));
                     } else {
                         let path = &options[index - 1];
+                        let selected = current.as_deref() == Some(path.to_string_lossy().as_ref());
                         let name = path
                             .file_stem()
                             .and_then(|name| name.to_str())
                             .unwrap_or("image");
-                        (
-                            clamp_text(name, 10),
-                            current.as_deref() == Some(path.to_string_lossy().as_ref()),
-                            SettingAction::Wallpaper(index - 1),
-                            false,
-                        )
-                    };
-                    let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
-                    painter.rect_filled(
-                        cell,
-                        4.0,
-                        if selected {
-                            THEME.accent_dim
-                        } else if hovered {
-                            THEME.panel_alt
-                        } else {
-                            THEME.panel
-                        },
-                    );
-                    painter.rect_stroke(
-                        cell,
-                        4.0,
-                        Stroke::new(
-                            1.0,
-                            if selected || adding {
-                                THEME.accent
+                        painter.rect_filled(
+                            cell,
+                            4.0,
+                            if hovered {
+                                THEME.panel_alt
                             } else {
-                                THEME.line
+                                THEME.panel
                             },
-                        ),
-                        StrokeKind::Inside,
-                    );
-                    painter.text(
-                        cell.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::monospace(8.5),
-                        if selected || adding {
-                            THEME.accent
-                        } else {
-                            THEME.text
-                        },
-                    );
-                    self.settings_hits.push((action, cell));
+                        );
+                        if let Some((texture, size)) = self.wallpaper_thumb(&ctx, path) {
+                            painter.image(texture, cell, cover_uv(size, cell), Color32::WHITE);
+                            // Scrims keep the caption readable on bright photos.
+                            painter.rect_filled(
+                                cell,
+                                4.0,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 40),
+                            );
+                            painter.rect_filled(
+                                Rect::from_min_max(pos2(cell.min.x, cell.max.y - 12.0), cell.max),
+                                0.0,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                            );
+                        }
+                        painter.text(
+                            pos2(cell.center().x, cell.max.y - 6.0),
+                            Align2::CENTER_CENTER,
+                            clamp_text(name, 11),
+                            FontId::monospace(7.5),
+                            if selected { THEME.accent } else { THEME.text },
+                        );
+                        if selected {
+                            painter.rect_stroke(
+                                cell.expand(1.0),
+                                5.0,
+                                Stroke::new(1.0, THEME.accent.linear_multiply(0.45)),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        painter.rect_stroke(
+                            cell,
+                            4.0,
+                            Stroke::new(
+                                if selected { 1.5 } else { 1.0 },
+                                if selected {
+                                    THEME.accent
+                                } else if hovered {
+                                    THEME.accent_dim
+                                } else {
+                                    THEME.line
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        self.settings_hits
+                            .push((SettingAction::Wallpaper(index - 1), cell));
+                    }
                 }
 
-                let keyboard_y =
-                    grid_top + total.div_ceil(per_row) as f32 * (button.y + 6.0) + 14.0;
+                let keyboard_y = grid_top + total.div_ceil(per_row) as f32 * (tile.y + 6.0) + 14.0;
                 self.setting_row(
                     painter,
                     Rect::from_min_size(pos2(content.min.x, keyboard_y - 3.0), content.size()),
@@ -4963,6 +5108,88 @@ impl Hud {
         self.notif_close = close;
     }
 
+    /// Stepper row for the terminal wallpaper transparency (5–100%, 5% steps).
+    fn setting_terminal_alpha(&mut self, painter: &Painter, inner: Rect, row: usize) {
+        let y = inner.min.y + row as f32 * 38.0;
+        let value = self.settings.terminal_alpha.clamp(5, 100);
+        let enabled = self.settings.terminal_bg_index() >= 2;
+        painter.text(
+            pos2(inner.min.x, y + 15.0),
+            Align2::LEFT_CENTER,
+            tr("壁纸透明度", "WALLPAPER ALPHA"),
+            FontId::monospace(10.0),
+            if enabled { THEME.text } else { THEME.muted },
+        );
+        painter.text(
+            pos2(inner.min.x + 106.0, y + 15.0),
+            Align2::LEFT_CENTER,
+            tr("磨砂 / 壁纸", "FROST / WALLPAPER"),
+            FontId::monospace(7.5),
+            THEME.muted,
+        );
+        let minus = Rect::from_min_size(pos2(inner.max.x - 154.0, y + 3.0), vec2(24.0, 24.0));
+        let bar = Rect::from_min_size(pos2(minus.max.x + 5.0, y + 3.0), vec2(96.0, 24.0));
+        let plus = Rect::from_min_size(pos2(bar.max.x + 5.0, y + 3.0), vec2(24.0, 24.0));
+        let down = value.saturating_sub(5).max(5);
+        let up = (value + 5).min(100);
+        for (rect, glyph, target, usable) in [
+            (minus, "-", down, down != value),
+            (plus, "+", up, up != value),
+        ] {
+            let hovered = self.cursor.is_some_and(|cursor| rect.contains(cursor));
+            painter.rect_filled(
+                rect,
+                4.0,
+                if hovered && usable {
+                    THEME.accent_dim
+                } else {
+                    THEME.panel
+                },
+            );
+            painter.rect_stroke(
+                rect,
+                4.0,
+                Stroke::new(
+                    1.0,
+                    if hovered && usable {
+                        THEME.accent
+                    } else {
+                        THEME.line
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::monospace(11.0),
+                if usable { THEME.accent } else { THEME.muted },
+            );
+            if usable {
+                self.settings_hits
+                    .push((SettingAction::TerminalAlpha(target), rect));
+            }
+        }
+        painter.rect_filled(bar, 4.0, THEME.panel);
+        let fill = Rect::from_min_max(
+            pos2(bar.min.x + 2.0, bar.min.y + 2.0),
+            pos2(
+                bar.min.x + 2.0 + (bar.width() - 4.0) * value as f32 / 100.0,
+                bar.max.y - 2.0,
+            ),
+        );
+        painter.rect_filled(fill, 2.0, THEME.accent_dim);
+        painter.rect_stroke(bar, 4.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
+        painter.text(
+            bar.center(),
+            Align2::CENTER_CENTER,
+            format!("{value}%"),
+            FontId::monospace(9.0),
+            if enabled { THEME.accent } else { THEME.muted },
+        );
+    }
+
     fn setting_row(
         &mut self,
         painter: &Painter,
@@ -6060,6 +6287,9 @@ impl Hud {
             }
             SettingAction::TerminalExternal(on) => self.settings.terminal_external = on,
             SettingAction::TerminalBg(index) => self.settings.set_terminal_bg_index(index),
+            SettingAction::TerminalAlpha(value) => {
+                self.settings.terminal_alpha = value.clamp(5, 100);
+            }
             SettingAction::SoundPack(index) => {
                 self.settings.set_sound_pack_index(index);
                 self.sound
@@ -6381,6 +6611,42 @@ fn cursor_paint(style: CursorStyle) -> CursorPaint {
             fill: Color32::WHITE,
         },
     }
+}
+
+/// UV rectangle that crops an image of `size` to fill `target` without
+/// stretching it (`object-fit: cover`).
+fn cover_uv(size: egui::Vec2, target: Rect) -> Rect {
+    let target_aspect = target.width() / target.height();
+    let image_aspect = size.x / size.y;
+    if image_aspect > target_aspect {
+        let width = target_aspect / image_aspect;
+        Rect::from_min_max(
+            pos2((1.0 - width) / 2.0, 0.0),
+            pos2((1.0 + width) / 2.0, 1.0),
+        )
+    } else {
+        let height = image_aspect / target_aspect;
+        Rect::from_min_max(
+            pos2(0.0, (1.0 - height) / 2.0),
+            pos2(1.0, (1.0 + height) / 2.0),
+        )
+    }
+}
+
+/// Bracket corners plus a faint outline, used for "add" tiles.
+fn bracket_frame(painter: &Painter, rect: Rect, color: Color32) {
+    let len = 7.0;
+    let stroke = Stroke::new(1.0, color);
+    for (corner, dx, dy) in [
+        (rect.left_top(), vec2(len, 0.0), vec2(0.0, len)),
+        (rect.right_top(), vec2(-len, 0.0), vec2(0.0, len)),
+        (rect.left_bottom(), vec2(len, 0.0), vec2(0.0, -len)),
+        (rect.right_bottom(), vec2(-len, 0.0), vec2(0.0, -len)),
+    ] {
+        painter.line_segment([corner, corner + dx], stroke);
+        painter.line_segment([corner, corner + dy], stroke);
+    }
+    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
 }
 
 fn draw_cursor(painter: &Painter, cursor: Pos2, kind: CursorKind, scale: f32, style: CursorStyle) {

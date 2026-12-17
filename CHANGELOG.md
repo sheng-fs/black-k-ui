@@ -12,6 +12,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Additional UI translations and fonts
 - More theme presets
 
+## [0.2.2] - 2026-12-17
+
+### Added
+
+- Built-in terminal wallpaper transparency: Settings → Session →
+  `壁纸透明度` is a stepper (5–100%, 5% steps) controlling how much of the
+  desktop wallpaper shows through the `磨砂` / `壁纸` terminal backgrounds; it
+  applies live, persists as `terminal_alpha=` and can be set with
+  `blackk-ui --set terminal_alpha=70`.
+- `blackk-ui --set wallpaper=/path/to/image` (or `wallpaper=none` to clear),
+  matching the Settings → Appearance picker.
+
+### Changed
+
+- Wallpaper settings now render cropped thumbnail previews with a caption
+  strip and a selected glow; the add tile uses HUD corner brackets.
+- The wallpaper browser shows a thumbnail per image (decoded lazily, cached,
+  a few per frame) and marks the active image with an accent bar.
+- Chinese name is now 布莱克客.
+
 ## [0.2.1] - 2026-12-13
 
 ### Added
@@ -114,7 +134,8 @@ Initial public release.
 - Child processes drop inherited capabilities before spawning (bubblewrap
   compatibility and least privilege).
 
-[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/sheng-fs/black-k-ui/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.2
 [0.2.1]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.1
 [0.2.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.2.0
 [0.1.0]: https://github.com/sheng-fs/black-k-ui/releases/tag/v0.1.0

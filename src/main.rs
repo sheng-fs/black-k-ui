@@ -37,8 +37,8 @@ Configuration:
   --print-settings   print the settings file path and contents
   --set key=value    update one or more settings and exit
                      keys: fps_cap idle_fps sound sound_pack terminal_bg
-                           terminal_external lock_on_start keyboard ui_scale
-                           accent dock pinned
+                           terminal_alpha terminal_external wallpaper
+                           lock_on_start keyboard ui_scale accent dock pinned
   --version, -V      print the version
   --help, -h         print this help
 ";

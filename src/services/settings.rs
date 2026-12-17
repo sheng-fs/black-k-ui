@@ -90,6 +90,9 @@ pub struct Settings {
     pub terminal_external: bool,
     /// Built-in terminal background: `默认`, `纯黑`, `磨砂` or `壁纸`.
     pub terminal_bg: String,
+    /// How visible the wallpaper is behind the built-in terminal, in percent
+    /// (5–100, only used by the `磨砂` and `壁纸` backgrounds).
+    pub terminal_alpha: u8,
 }
 
 impl Default for Settings {
@@ -120,6 +123,7 @@ impl Default for Settings {
             ui_scale: String::from("自动"),
             terminal_external: false,
             terminal_bg: String::from("默认"),
+            terminal_alpha: 40,
         }
     }
 }
@@ -244,6 +248,11 @@ impl Settings {
                         settings.terminal_bg = value.to_string();
                     }
                 }
+                "terminal_alpha" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.terminal_alpha = v.clamp(5, 100);
+                    }
+                }
                 _ => {}
             }
         }
@@ -300,6 +309,7 @@ impl Settings {
         text.push_str(&format!("sound_pack={}\n", self.sound_pack));
         text.push_str(&format!("terminal_external={}\n", self.terminal_external));
         text.push_str(&format!("terminal_bg={}\n", self.terminal_bg));
+        text.push_str(&format!("terminal_alpha={}\n", self.terminal_alpha));
         text
     }
 
@@ -336,6 +346,19 @@ impl Settings {
                 self.terminal_bg = value.to_string();
             }
             "terminal_external" => self.terminal_external = flag,
+            "wallpaper" => {
+                if value.is_empty() || matches!(value, "none" | "无") {
+                    self.wallpaper = None;
+                } else {
+                    self.wallpaper = Some(value.to_string());
+                }
+            }
+            "terminal_alpha" => {
+                let Ok(v) = value.parse::<u8>() else {
+                    return false;
+                };
+                self.terminal_alpha = v.clamp(5, 100);
+            }
             "lock_on_start" => self.lock_on_start = flag,
             "keyboard" => self.keyboard = flag,
             "ui_scale" => self.ui_scale = value.to_string(),

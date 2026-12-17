@@ -921,3 +921,20 @@ pub fn load_wallpaper(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     let (width, height) = rgba.dimensions();
     Some((width as usize, height as usize, rgba.into_raw()))
 }
+
+/// Decodes a small RGBA preview for thumbnail grids and picker rows.
+pub fn load_thumbnail(
+    path: &Path,
+    max_width: u32,
+    max_height: u32,
+) -> Option<(usize, usize, Vec<u8>)> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    let thumb = decoded.thumbnail(max_width, max_height);
+    let rgba = thumb.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some((width as usize, height as usize, rgba.into_raw()))
+}
