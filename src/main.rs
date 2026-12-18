@@ -51,8 +51,23 @@ Configuration:
   --set key=value    update one or more settings and exit
                      keys: fps_cap idle_fps sound sound_pack terminal_bg
                            terminal_alpha terminal_external wallpaper
-                           window_effects lock_on_start keyboard ui_scale
-                           accent dock pinned
+                           window_effects cursor_animation night_light dnd
+                           auto_lock lock_on_start keyboard ui_scale accent
+                           dock pinned
+
+Shortcuts:
+  Super              start menu; type >cmd or Alt+F2 to run a command
+  Super+1..4         switch virtual desktop
+  Super+Shift+1..4   move focused window to another desktop
+  Super+Left/Right   snap window to half screen; Super+Up maximize
+  Super+Down         restore / minimize; Super+M minimize; Super+Q close
+  Super+D            show desktop; Super+E file manager
+  Alt+Tab            window switcher (hold Alt, Tab to cycle)
+  Super+L / Super+A  lock session; Super+K settings
+  Super+R            start / stop screen recording
+  PrintScreen        screenshot; Shift+PrintScreen capture region
+  Volume/Brightness keys control audio and backlight with an OSD
+
   --version, -V      print the version
   --help, -h         print this help
 ";
@@ -242,6 +257,13 @@ fn build_renderer(args: &Args, width: usize, height: usize) -> Renderer {
                 software()
             }
         },
+    }
+}
+
+/// Gives files written by the root HUD (screenshots) to the desktop user.
+fn hand_over(path: &std::path::Path) {
+    if let Some((uid, gid, _)) = crate::services::auth::child_identity() {
+        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
     }
 }
 
@@ -539,14 +561,53 @@ fn main() -> Result<()> {
         if hud.take_screenshot_request() {
             let path = capture::default_screenshot_path();
             match capture::save_png(&path, width, height, frame) {
-                Ok(()) => hud.notify(
-                    "CAPTURE",
-                    &pick(
-                        format!("截图已保存 → {}", path.display()),
-                        format!("Screenshot saved → {}", path.display()),
-                    ),
-                    THEME.accent,
-                ),
+                Ok(()) => {
+                    hand_over(&path);
+                    hud.notify(
+                        "CAPTURE",
+                        &pick(
+                            format!("截图已保存 → {}", path.display()),
+                            format!("Screenshot saved → {}", path.display()),
+                        ),
+                        THEME.accent,
+                    );
+                }
+                Err(err) => hud.notify("CAPTURE", &format!("截图失败: {err:#}"), THEME.danger),
+            }
+        }
+        if let Some((x, y, region_width, region_height)) = hud.take_screenshot_region() {
+            let path = capture::default_screenshot_path();
+            match capture::save_png_region(
+                &path,
+                width,
+                height,
+                frame,
+                x,
+                y,
+                region_width,
+                region_height,
+            ) {
+                Ok(()) => {
+                    hand_over(&path);
+                    hud.notify(
+                        "CAPTURE",
+                        &pick(
+                            format!(
+                                "截图已保存 → {}（{}×{}）",
+                                path.display(),
+                                region_width,
+                                region_height
+                            ),
+                            format!(
+                                "Screenshot saved → {} ({}×{})",
+                                path.display(),
+                                region_width,
+                                region_height
+                            ),
+                        ),
+                        THEME.accent,
+                    );
+                }
                 Err(err) => hud.notify("CAPTURE", &format!("截图失败: {err:#}"), THEME.danger),
             }
         }

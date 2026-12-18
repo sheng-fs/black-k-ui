@@ -13,6 +13,9 @@ systemd ── blackk-ui (单进程)
              ├─ 终端读取线程      PTY master → vte Parser → Screen
              ├─ telemetry / netmon / location / threats 采集线程
              ├─ wifi             按需 spawn 的 nmcli 扫描/连接线程
+             ├─ audio / power    音量（wpctl/pactl/amixer，去抖控制线程）与电池/背光轮询
+             ├─ notify-dbus      org.freedesktop.Notifications 服务线程
+             ├─ app-icons        后台 PNG/SVG 图标解码线程
              └─ 音效播放线程      按需 spawn 播放器进程
 ```
 
@@ -44,9 +47,10 @@ systemd ── blackk-ui (单进程)
   - `--renderer auto` 在 GL 驱动是 CPU 回退（llvmpipe / softpipe / swrast）或初始化失败时自动使用软件光栅化；`--renderer gpu` 可强制 GPU；`--gpu-probe` 打印驱动信息。
 - **窗口合成效果**：窗口外框使用 egui 圆角矩形与三层半透明偏移阴影；新窗口带 0.9→1.0 缩放 + 下滑的开启动画；内容纹理在下载入时对底角应用 alpha 圆角遮罩（`mask_bottom_corners`），从而在圆角外露出桌面；`window_effects` 设置可关闭全部效果。
 - **抓屏与录制**（`src/services/capture/`）：
-  - 截图：`save_png` 直接用 `png` 编码当前帧；`PrintScreen` 保存到 `~/Pictures/blackk-ui-<时间>.png`，`--screenshot` 可在指定延迟后保存并退出；
+  - 截图：`save_png` 直接用 `png` 编码当前帧；`PrintScreen` 保存到 `~/Pictures/blackk-ui-<时间>.png`，`Shift+PrintScreen` 进入交互选区（`RegionSelect`），松开后由 `save_png_region` 裁剪保存；保存后文件 chown 给当前登录用户；`--screenshot` 可在指定延迟后保存并退出；
   - 录制：`Recorder` 启动 `ffmpeg -f rawvideo -pix_fmt bgra ... libx264`，通过有界 `sync_channel(2)` 把帧送给写线程，按 `fps` 节流，ffmpeg 落后时丢帧；`Super+R` 切换录制到 `~/Videos/blackk-ui-<时间>.mp4`，顶栏显示闪烁 REC 徽标。
 - **字体**：egui 内置字体 + 运行时追加的系统 CJK 字体，保证中文标签可用。
+- **位图光标**（`src/app/cursor.rs` + `assets/cursors/`）：旧的程序化光标（箭头、手型、移动、缩放、文本等 7 种）经 SoftwareRenderer 在黑白双背景上渲染并用 alpha matte 还原透明通道，生成 2 种配色（outline / solid）× 7 种 × 8 帧的 PNG 精灵表；运行时 `CursorAtlas` 解码为纹理，按当前强调色着色并循环播放呼吸光晕/脉冲/闪烁帧，`cursor_animation=false` 时固定第一帧。程序化绘制代码仅保留在 `#[cfg(test)]` 的 `dump_cursor_sheets` 生成器里。
 - **登录与会话切换**（`src/services/auth.rs`）：
   - root 服务启动必出登录界面（`--no-login` 可调试跳过）；`LockScreen` 提供可编辑用户名 + 密码，`Tab` 切换字段、`Enter` 提交，点击字段聚焦；
   - 通过 PAM（`login` / `su` 服务）在后台线程认证，支持 root 与普通用户；
@@ -79,17 +83,18 @@ disp.present_argb(frame);
 ### 绘制顺序（自底向上）
 
 1. 壁纸（压暗）与 HUD 面板（系统/文件/内存/应用栏/终端/地球/CPU/任务/网络/键盘）
-2. 应用窗口（全屏矩形，按 HUD 窗口几何缩放绘制客户端画面）
-3. 顶栏 `BLACK//K`
-4. 状态栏（四边，可多条）
+2. 顶栏 `BLACK//K`
+3. 应用窗口：绘制在 `window_work_area`（扣除顶栏与已启用状态栏）内，仅显示当前工作区窗口，拖动时绘制吸附预览
+4. 状态栏（四边，可多条；含工作区指示与真实音量/电池图标）
 5. 面板边框 / 开机动画
-6. 开始菜单、右键菜单、设置
-7. 托盘弹窗、WiFi 面板、通知中心、电源菜单
+6. 开始菜单（含 `>` 命令行）、右键菜单、设置
+7. 托盘弹窗（音量/亮度滑块/电源/运行应用）、WiFi 面板、通知中心、日历弹窗、电源菜单
 8. 任务管理器（全屏遮罩 + 居中面板）
 9. 威胁地图
-10. 软件光标
+10. Alt+Tab 切换器、区域截图遮罩、音量/亮度 OSD、通知浮窗、夜间暖色滤镜
+11. 软件光标
 
-窗口层位于面板之上、状态栏之下，因此最大化窗口不会盖住状态栏。
+窗口层位于面板之上、状态栏之下；最大化/吸附使用的工作区矩形会扣除顶栏和状态栏，因此 HUD 框架始终可见。
 
 ### 命中顺序（`handle_hud_click`）
 
@@ -105,7 +110,11 @@ disp.present_argb(frame);
 
 ### 窗口模型
 
-- `WinState` 记录每个 Wayland/X11 窗口的 HUD 矩形、最大化、最小化、还原尺寸；
+- `WinState` 记录每个 Wayland/X11 窗口的 HUD 矩形、最大化、最小化、还原尺寸、所属工作区 `workspace` 与开启动画进度；
+- **工作区**：4 个虚拟桌面，`active_workspace` 持久化到设置；状态栏工作区按钮与 `Super+1..4` 切换，`Super+Shift+1..4` 移动焦点窗口；切换时重新计算 Wayland 焦点并重设布局；
+- **Alt+Tab 切换器**：按最近聚焦顺序（`recent_windows`）列出所有窗口，显示应用图标、名称与工作区标签；松开 Alt / Enter 确认，Esc 取消；
+- **吸附**：拖动靠近屏幕边缘时依据 `snap_zone` 显示半屏/四分之一屏预览，松手调用 `apply_snap` 写入矩形或最大化；`Super+方向键` 复用相同逻辑；双击标题栏调用 `toggle_maximize`；
+- **窗口工作区**：`window_work_area` 根据顶栏和状态栏边缘计算可用矩形，避免最大化窗口遮挡 HUD 框架；
 - 同屏存在大窗口（≥400×300）时，小于 200×100 的顶层窗口被视为辅助窗口（AT-SPI、隐藏 scratch 窗口）忽略，避免其被放大铺满屏幕；
 - `WinMemory` 把窗口几何与最大化状态写入设置，重启后恢复；
 - 边缘命中带 12px，拖动时若该方向已铺满则先收缩到 68%/72%；
@@ -133,6 +142,7 @@ X11 应用（Firefox 等）通过 `xdotool` 同步几何：
 
 - 直接读取 `/dev/input/event*`（未使用 libinput）：
   - 键盘设备 → `Key{code,pressed}` + 翻译后的 `Bytes`（终端输入）；
+  - 修饰键（Shift/Ctrl/Alt）变化 → `Modifiers{shift,ctrl,alt}`，HUD 用于 `Alt+Tab`、`Alt+F2`、`Shift+PrintScreen` 并向 Wayland 客户端发布 modifier mask；
   - 指针设备 → `PointerAbs` / `Wheel`；VMMouse 会把滚轮拆到同名非主 event 节点，代码按“仅滚轮节点”处理；
   - `Button` 事件用于 HUD 点击；
   - `SwitchVt` 用于捕捉 VT 切换键。
@@ -154,8 +164,11 @@ X11 应用（Firefox 等）通过 `xdotool` 同步几何：
 
 | 模块 | 职责 |
 | --- | --- |
-| `telemetry` | `sysinfo` 采集 CPU、内存、负载、运行时长、进程列表 |
-| `netmon` | `/proc/net/dev` 计算收发速率；`/proc/net/tcp{,6}` 枚举 ESTABLISHED 对端，结合地理库生成连接点 |
+| `telemetry` | `sysinfo` 采集 CPU、内存、负载、运行时长、进程列表（`MetricsSnapshot` 由 `Arc` 共享） |
+| `netmon` | `/proc/net/dev` 计算收发速率；`/proc/net/tcp{,6}` 枚举 ESTABLISHED 对端，结合地理库生成连接点；`getifaddrs` 提供默认网卡与 IPv4 |
+| `audio` | `wpctl` / `pactl` / `amixer` 查询与设置音量/静音；命令以登录用户身份在 `/run/user/<uid>` 执行；单去抖工作线程避免拖滑块时进程风暴 |
+| `power` | sysfs 读取电池容量/状态/功耗估算与 AC 在线状态，读写 `/sys/class/backlight/*/brightness` |
+| `notify` | 会话总线上的 `org.freedesktop.Notifications`（zbus），把 `Notify` 事件经 channel 投递给 HUD；会话总线由 `ensure_session_bus` 用自定义配置创建，socket 允许不同 UID 连接 |
 | `location` | `BLACKK_LAT/LON` 环境变量 → `ip-api.com:80` HTTP 查询 → 系统时区估算；每 300 秒刷新，后台线程 |
 | `threats` | 每 20 秒 `curl` Radware 公开接口并浅解析 JSON；失败超过 150 秒则切回本地模拟攻击流（城市对 + 攻击类型 + LCG 随机） |
 | `sound` | 启动时合成 `tick/click/toggle` 三个 44.1kHz 16-bit WAV 到 `~/.cache/blackk-ui/sfx`；按 `pw-play → paplay → aplay → ffplay → mpv → play` 探测播放器，35ms 节流 |

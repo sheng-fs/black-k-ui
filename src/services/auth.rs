@@ -220,6 +220,33 @@ pub fn lookup_user(name: &str) -> Option<UserRecord> {
 
 /// Account pre-filled on the login screen: `BLACKK_DEFAULT_USER`, otherwise
 /// the first regular account, otherwise the current user.
+/// Regular local accounts shown as quick-select chips on the login screen.
+pub fn human_users() -> Vec<String> {
+    let Ok(passwd) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    let mut users: Vec<(u32, String)> = Vec::new();
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let Ok(uid) = fields[2].parse::<u32>() else {
+            continue;
+        };
+        let shell = fields[6];
+        if (1000..60000).contains(&uid)
+            && !shell.ends_with("nologin")
+            && !shell.ends_with("false")
+            && !fields[0].is_empty()
+        {
+            users.push((uid, fields[0].to_string()));
+        }
+    }
+    users.sort_by_key(|(uid, _)| *uid);
+    users.into_iter().take(6).map(|(_, name)| name).collect()
+}
+
 pub fn default_login_user() -> String {
     if let Ok(user) = std::env::var("BLACKK_DEFAULT_USER") {
         let user = user.trim();

@@ -15,7 +15,7 @@
 [![systemd](https://img.shields.io/badge/Service-systemd-111111?logo=systemd&logoColor=white)](#技术栈)
 [![Platform](https://img.shields.io/badge/Platform-Linux-informational?logo=linux&logoColor=white)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](#)
 [![Status](https://img.shields.io/badge/Status-active-success)](#)
 
 </div>
@@ -59,17 +59,20 @@
 | :--- | :--- |
 | HUD 桌面 | 系统信息、文件、内存、启动器、终端、地球仪、CPU / 进程 / 流量面板、虚拟键盘 |
 | 应用栏 | 左下快捷方式栏：默认浏览器 / 回收站 / 主目录；拖动图标排序，把开始菜单或状态栏里的应用图标拖进来即可添加 |
-| 状态栏 | 上 / 下 / 左 / 右任选并可多条；固定应用、任务按钮、系统托盘、通知铃铛、时钟、电源 |
-| 应用搜索 | 单独按 `Win`（`Super`）打开开始菜单，输入即过滤应用，`Enter` 启动第一项；左侧分类跟随系统菜单（Kali 01–17 分组，其余按 XDG 分类） |
+| 状态栏 | 上 / 下 / 左 / 右任选并可多条；工作区切换、固定应用、纯图标任务按钮、真实音量/电量图标、通知铃铛、时钟（点击弹日历）、电源 |
+| 应用搜索与运行 | 单独按 `Win`（`Super`）打开开始菜单，输入即过滤，`↑`/`↓` 选择，`Enter` 启动；`Alt+F2` 或在查询框输入 `>` 直接运行命令；左侧分类跟随系统菜单（Kali 01–17 分组，其余按 XDG 分类） |
+| 工作区与窗口 | 4 个虚拟桌面（`Super+1..4` 切换，`Super+Shift+1..4` 移动窗口）、`Alt+Tab` 窗口切换器、拖到边缘吸附并实时预览、`Super+方向键` 吸附/最大化/还原、双击标题栏最大化、`Super+D/M/Q/E` |
+| 托盘与 OSD | 网卡/IP 与速率、真实音量与静音（PipeWire / PulseAudio / ALSA）、亮度滑块（无背光时软件调光）、电池/电源状态、运行应用列表；状态栏网络图标区分有线/Wi-Fi；滑块可拖动或滚轮调节，媒体键显示 OSD |
+| 通知 | 支持 D-Bus `org.freedesktop.Notifications`（`notify-send` 与各类应用）、右上角浮窗、消息中心与免打扰；时钟点击弹出月历 |
 | 任务管理器 | 点 `CPU // LOAD` 启动系统自带任务管理器（`xfce4-taskmanager`、`gnome-system-monitor` 等），缺失时回退内置面板 |
 | WiFi | 点网络图标：扫描、选择 SSID、输入密码连接（`nmcli`），结果写入通知中心 |
 | 电源菜单 | 挂起 / 重启 / 关机 / 注销 / 取消，重启与关机带二次确认；电源按钮固定最右侧 |
 | 威胁地图 | 点地球仪打开 Robinson 投影世界地图，流星式 DDoS 攻击；离线自动降级为模拟数据 |
 | 终端 | 真实 PTY + `vte`，兼容 `fastfetch`、`htop` 等 ANSI 程序；菜单里的命令行应用（`Terminal=true`）直接在这个终端里运行 |
 | X11 应用 | 内置合成器 + Xwayland + openbox；拖动、边缘缩放、最小化 / 最大化 / 关闭；圆角、投影与开启动画 |
-| 抓屏与录制 | `PrintScreen` 截图、`Super+R` 调 ffmpeg 录屏（顶栏 REC 指示），也支持命令行 `--screenshot` / `--record` |
-| 设置 | 最高 240 FPS、窗口特效开关、状态栏布局、锁屏、终端背景与外部终端开关、强调色、壁纸（可添加，支持 PNG/JPG/WEBP/BMP/GIF）、光标、按键动效、音效、界面缩放 |
-| 登录界面 | PAM 认证任意系统账号（root 或普通用户），可编辑用户名与密码，`Super+L` 锁定；登录后终端、应用与文件浏览器都以该用户身份运行 |
+| 抓屏与录制 | `PrintScreen` 全屏截图、`Shift+PrintScreen` 拖动选区截图、`Super+R` 调 ffmpeg 录屏（顶栏 REC 指示），也支持命令行 `--screenshot` / `--record` |
+| 设置 | 最高 240 FPS、窗口特效开关、夜间模式、光标动态开关、状态栏布局、锁屏、自动锁屏时间、终端背景与外部终端开关、强调色、壁纸（可添加，支持 PNG/JPG/WEBP/BMP/GIF）、位图光标（三种配色/尺寸）、按键动效、音效、界面缩放 |
+| 登录界面 | PAM 认证任意系统账号（root 或普通用户），可编辑用户名与密码并提供用户快捷切换，`Super+L` / `Super+A` 锁定；登录后终端、应用与文件浏览器都以该用户身份运行 |
 | 国际化 | 界面跟随系统 locale（`zh*` → 中文，其余英文） |
 
 ---
@@ -103,8 +106,8 @@ cargo build --release
 ### 从发布包安装
 
 ```bash
-tar xzf blackk-ui-0.3.0-x86_64-unknown-linux-gnu.tar.gz
-cd blackk-ui-0.3.0-x86_64-unknown-linux-gnu
+tar xzf blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz
+cd blackk-ui-0.4.0-x86_64-unknown-linux-gnu
 sudo ./install.sh --user "$USER"
 ```
 
@@ -205,7 +208,7 @@ cargo build --release
 | [贡献指南](CONTRIBUTING.md) | 开发环境、代码规范、提交信息、翻译流程、PR 流程 |
 | [行为准则](CODE_OF_CONDUCT.md) | 社区行为规范与处理方式 |
 | [安全策略](SECURITY.md) | 支持版本与漏洞私密上报 |
-| [更新日志](CHANGELOG.md) | 版本历史（当前 **v0.1.0**） |
+| [更新日志](CHANGELOG.md) | 版本历史（当前 **v0.4.0**） |
 
 ---
 

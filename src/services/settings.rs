@@ -59,6 +59,8 @@ pub struct Settings {
     pub cursor_scale: f32,
     /// Cursor palette: `默认`, `白色` or `实心`.
     pub cursor_style: String,
+    /// Animate the bitmap cursor frames (pulse glow / directional motion).
+    pub cursor_animation: bool,
     /// Names of the applications pinned to the status bar (`;` separated).
     /// Empty means "fall back to the first launcher entries".
     pub pinned: String,
@@ -96,6 +98,14 @@ pub struct Settings {
     /// Compositor effects for application windows: rounded corners, drop
     /// shadows and open animations.
     pub window_effects: bool,
+    /// Do-not-disturb: record messages silently without unread badges or toasts.
+    pub dnd: bool,
+    /// Lock the session after this many idle minutes (0 disables auto-lock).
+    pub auto_lock: u32,
+    /// Warm night-light tint over the desktop.
+    pub night_light: bool,
+    /// Active virtual desktop, persisted between sessions.
+    pub workspace: u8,
 }
 
 impl Default for Settings {
@@ -112,6 +122,7 @@ impl Default for Settings {
             bars: bars.to_string(),
             cursor_scale: 1.0,
             cursor_style: String::from("默认"),
+            cursor_animation: true,
             pinned: String::new(),
             dock: String::new(),
             lock_on_start: false,
@@ -128,6 +139,10 @@ impl Default for Settings {
             terminal_bg: String::from("默认"),
             terminal_alpha: 40,
             window_effects: true,
+            dnd: false,
+            auto_lock: 0,
+            night_light: false,
+            workspace: 0,
         }
     }
 }
@@ -260,6 +275,21 @@ impl Settings {
                 "window_effects" => {
                     settings.window_effects = value == "true" || value == "1";
                 }
+                "cursor_animation" => {
+                    settings.cursor_animation = value == "true" || value == "1";
+                }
+                "dnd" => settings.dnd = value == "true" || value == "1",
+                "night_light" => settings.night_light = value == "true" || value == "1",
+                "auto_lock" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.auto_lock = v.min(60);
+                    }
+                }
+                "workspace" => {
+                    if let Ok(v) = value.parse::<u8>() {
+                        settings.workspace = v.min(3);
+                    }
+                }
                 _ => {}
             }
         }
@@ -317,7 +347,12 @@ impl Settings {
         text.push_str(&format!("terminal_external={}\n", self.terminal_external));
         text.push_str(&format!("terminal_bg={}\n", self.terminal_bg));
         text.push_str(&format!("terminal_alpha={}\n", self.terminal_alpha));
+        text.push_str(&format!("cursor_animation={}\n", self.cursor_animation));
         text.push_str(&format!("window_effects={}\n", self.window_effects));
+        text.push_str(&format!("dnd={}\n", self.dnd));
+        text.push_str(&format!("auto_lock={}\n", self.auto_lock));
+        text.push_str(&format!("night_light={}\n", self.night_light));
+        text.push_str(&format!("workspace={}\n", self.workspace));
         text
     }
 
@@ -367,7 +402,34 @@ impl Settings {
                 };
                 self.terminal_alpha = v.clamp(5, 100);
             }
+            "cursor_scale" => {
+                let Ok(v) = value.parse::<f32>() else {
+                    return false;
+                };
+                self.cursor_scale = v.clamp(0.8, 2.5);
+            }
+            "cursor_style" => {
+                if !matches!(value, "默认" | "白色" | "实心") {
+                    return false;
+                }
+                self.cursor_style = value.to_string();
+            }
+            "cursor_animation" => self.cursor_animation = flag,
             "window_effects" => self.window_effects = flag,
+            "dnd" => self.dnd = flag,
+            "night_light" => self.night_light = flag,
+            "auto_lock" => {
+                let Ok(v) = value.parse::<u32>() else {
+                    return false;
+                };
+                self.auto_lock = v.min(60);
+            }
+            "workspace" => {
+                let Ok(v) = value.parse::<u8>() else {
+                    return false;
+                };
+                self.workspace = v.min(3);
+            }
             "lock_on_start" => self.lock_on_start = flag,
             "keyboard" => self.keyboard = flag,
             "ui_scale" => self.ui_scale = value.to_string(),
@@ -554,5 +616,28 @@ impl Settings {
             _ => "标准",
         }
         .to_string();
+    }
+
+    /// Index into the auto-lock presets: off, 1, 5, 10, 15, 30 minutes.
+    pub fn auto_lock_index(&self) -> u8 {
+        match self.auto_lock {
+            0 => 0,
+            1..=4 => 1,
+            5..=9 => 2,
+            10..=14 => 3,
+            15..=29 => 4,
+            _ => 5,
+        }
+    }
+
+    pub fn set_auto_lock_index(&mut self, index: u8) {
+        self.auto_lock = match index {
+            1 => 1,
+            2 => 5,
+            3 => 10,
+            4 => 15,
+            5 => 30,
+            _ => 0,
+        };
     }
 }

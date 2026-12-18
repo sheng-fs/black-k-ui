@@ -1330,7 +1330,10 @@ fn spawn_xwayland(runtime_dir: &str) {
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
     match Command::new("Xwayland")
-        .args([":0", "-rootless", "-noreset"])
+        // `-ac` disables X access control: the HUD runs as root but desktop
+        // apps are dropped to the logged-in user, which would otherwise be
+        // rejected with "Authorization required".
+        .args([":0", "-rootless", "-noreset", "-ac"])
         .env("XDG_RUNTIME_DIR", runtime_dir)
         .env("WAYLAND_DISPLAY", "wayland-1")
         .stdin(Stdio::null())

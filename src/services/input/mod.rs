@@ -13,12 +13,33 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
 pub enum InputEvent {
-    Key { code: u16, pressed: bool },
+    Key {
+        code: u16,
+        pressed: bool,
+    },
+    /// Live modifier state (Shift / Ctrl / Alt), also forwarded to the HUD
+    /// for shortcuts such as Alt+Tab and Shift+PrintScreen.
+    Modifiers {
+        shift: bool,
+        ctrl: bool,
+        alt: bool,
+    },
     Bytes(Vec<u8>),
-    Pointer { dx: i32, dy: i32 },
-    PointerAbs { x: f32, y: f32 },
-    Button { button: u16, pressed: bool },
-    Wheel { delta: i32 },
+    Pointer {
+        dx: i32,
+        dy: i32,
+    },
+    PointerAbs {
+        x: f32,
+        y: f32,
+    },
+    Button {
+        button: u16,
+        pressed: bool,
+    },
+    Wheel {
+        delta: i32,
+    },
     SwitchVt(u32),
 }
 
@@ -366,14 +387,17 @@ fn read_device(
         match event.code {
             42 | 54 => {
                 shift = event.value != 0;
+                let _ = tx.send(InputEvent::Modifiers { shift, ctrl, alt });
                 continue;
             }
             29 | 97 => {
                 ctrl = event.value != 0;
+                let _ = tx.send(InputEvent::Modifiers { shift, ctrl, alt });
                 continue;
             }
             56 | 100 => {
                 alt = event.value != 0;
+                let _ = tx.send(InputEvent::Modifiers { shift, ctrl, alt });
                 continue;
             }
             _ => {}

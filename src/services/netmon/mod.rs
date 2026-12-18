@@ -26,6 +26,10 @@ pub struct Peer {
 pub struct NetState {
     pub peers: Vec<Peer>,
     pub total: usize,
+    /// Default-route network interface (e.g. `eth0`).
+    pub iface: String,
+    /// Primary IPv4 address on that interface.
+    pub local_ip: String,
 }
 
 pub struct NetMon {
@@ -40,9 +44,12 @@ impl NetMon {
             let mut cache: HashMap<IpAddr, Geo> = HashMap::new();
             loop {
                 let peers = poll_once(&mut cache);
+                let (iface, local_ip) = local_network();
                 if let Ok(mut guard) = slot.lock() {
                     guard.total = peers.len();
                     guard.peers = peers;
+                    guard.iface = iface;
+                    guard.local_ip = local_ip;
                 }
                 std::thread::sleep(Duration::from_secs(4));
             }
@@ -56,6 +63,82 @@ impl NetMon {
             .map(|state| state.clone())
             .unwrap_or_default()
     }
+}
+
+/// True when the interface is a wireless NIC (driven by cfg80211/mac80211).
+pub fn iface_is_wireless(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with("wl") {
+        return true;
+    }
+    let base = std::path::Path::new("/sys/class/net").join(name);
+    base.join("wireless").exists() || base.join("phy80211").exists()
+}
+
+/// Resolves the default-route interface and its primary IPv4 address.
+fn local_network() -> (String, String) {
+    let iface = default_iface().unwrap_or_default();
+    let mut addresses: Vec<(String, String)> = Vec::new();
+    unsafe {
+        let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut list) == 0 && !list.is_null() {
+            let mut cursor = list;
+            while !cursor.is_null() {
+                let entry = &*cursor;
+                if !entry.ifa_addr.is_null() && !entry.ifa_name.is_null() {
+                    let family = (*entry.ifa_addr).sa_family as i32;
+                    if family == libc::AF_INET {
+                        let name = std::ffi::CStr::from_ptr(entry.ifa_name)
+                            .to_string_lossy()
+                            .into_owned();
+                        if name != "lo" {
+                            let addr = &*(entry.ifa_addr as *const libc::sockaddr_in);
+                            let ip = std::net::Ipv4Addr::from(addr.sin_addr.s_addr.to_ne_bytes());
+                            let text = ip.to_string();
+                            if !text.starts_with("169.254.") {
+                                addresses.push((name, text));
+                            }
+                        }
+                    }
+                }
+                cursor = entry.ifa_next;
+            }
+            libc::freeifaddrs(list);
+        }
+    }
+    let chosen = addresses
+        .iter()
+        .find(|(name, _)| name == &iface)
+        .or_else(|| addresses.first())
+        .map(|(_, ip)| ip.clone())
+        .unwrap_or_default();
+    let chosen_iface = if iface.is_empty() {
+        addresses
+            .first()
+            .map(|(name, _)| name.clone())
+            .unwrap_or_default()
+    } else {
+        iface
+    };
+    (chosen_iface, chosen)
+}
+
+fn default_iface() -> Option<String> {
+    if let Ok(text) = std::fs::read_to_string("/proc/net/route") {
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            if fields.len() >= 2 && fields[1] == "00000000" {
+                return Some(fields[0].to_string());
+            }
+        }
+    }
+    let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    entries.flatten().find_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        (name != "lo").then_some(name)
+    })
 }
 
 #[derive(Clone, Debug)]

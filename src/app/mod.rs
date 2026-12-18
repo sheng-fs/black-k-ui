@@ -1,9 +1,11 @@
 pub mod boot;
+pub mod cursor;
 pub mod i18n;
 pub mod theme;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -12,6 +14,7 @@ use egui::{
     vec2,
 };
 
+use crate::app::cursor::CursorAtlas;
 use crate::core::metrics::{MetricsSnapshot, human_bytes, human_rate};
 use crate::modules::files::{FileEntry, draw_files, home_dir, open_path, scan};
 use crate::modules::globe::draw_globe;
@@ -24,10 +27,13 @@ use crate::services::apps::{
     AppEntry, AppGroup, discover, discover_groups, ensure_session_bus, is_wallpaper_image,
     load_icon, load_thumbnail, load_wallpaper, spawn_in_terminal,
 };
+use crate::services::audio::{Audio, AudioState};
 use crate::services::auth;
 use crate::services::input::{Input, InputEvent};
 use crate::services::location::Location;
-use crate::services::netmon::NetMon;
+use crate::services::netmon::{NetMon, NetState};
+use crate::services::notify::{self, NotifyEvent};
+use crate::services::power::{Battery, Power, PowerState};
 use crate::services::settings::{BarEdge, Settings};
 use crate::services::sound::{Sound, SoundKind, SoundPack};
 use crate::services::telemetry::Telemetry;
@@ -44,6 +50,14 @@ const KALI_LOGO_W: usize = 40;
 const KALI_LOGO_H: usize = 40;
 const KALI_LOGO: &[u8] = include_bytes!("../assets/kali_logo.rgba");
 const SETTINGS_TABS: [&str; 4] = ["性能", "界面", "会话", "外观"];
+/// Number of virtual desktops (workspaces) the window manager offers.
+const WORKSPACES: usize = 4;
+const STATUS_BAR_HEIGHT: f32 = 32.0;
+const STATUS_BAR_MARGIN: f32 = 5.0;
+const TOP_BAR_HEIGHT: f32 = 56.0;
+
+/// One decoded app icon sent from the background loader.
+type IconChunk = (usize, usize, usize, Vec<u8>);
 
 #[derive(Clone, Copy, PartialEq)]
 enum CursorKind {
@@ -93,6 +107,12 @@ enum SettingAction {
     TerminalAlpha(u8),
     /// Toggle window compositor effects (rounded corners, shadows, animations).
     WindowEffects(bool),
+    /// Animate the bitmap cursor frames.
+    CursorAnimation(bool),
+    /// Auto-lock timeout preset index (0 off, 1..=5 minutes).
+    AutoLock(u8),
+    /// Warm night-light overlay.
+    NightLight(bool),
     Close,
 }
 
@@ -123,6 +143,8 @@ struct LockScreen {
     error: Option<String>,
     pending: Option<Receiver<Result<String, String>>>,
     attempts: u32,
+    /// Regular local accounts offered as quick-select chips.
+    users: Vec<String>,
 }
 
 impl LockScreen {
@@ -136,6 +158,7 @@ impl LockScreen {
             error: None,
             pending: None,
             attempts: 0,
+            users: auth::human_users(),
         }
     }
 }
@@ -176,6 +199,8 @@ struct WinState {
     aspect: f32,
     /// Open animation progress (0 → 1).
     open: f32,
+    /// Virtual desktop this window belongs to.
+    workspace: usize,
 }
 
 /// Geometry remembered from the last application window so that newly
@@ -277,6 +302,10 @@ struct StatusBarHits {
     wifi: Rect,
     /// Notification bell; clicking it opens the message centre.
     bell: Rect,
+    /// Clock readout; clicking it opens the calendar popup.
+    clock: Rect,
+    /// Virtual-desktop switcher buttons (workspace index, rect).
+    workspaces: Vec<(usize, Rect)>,
     /// Icons of running tray applications, keyed by window id.
     tray_apps: Vec<(u64, Rect)>,
 }
@@ -296,6 +325,8 @@ impl Default for StatusBarHits {
             tray: Rect::NOTHING,
             wifi: Rect::NOTHING,
             bell: Rect::NOTHING,
+            clock: Rect::NOTHING,
+            workspaces: Vec::new(),
             tray_apps: Vec::new(),
         }
     }
@@ -366,6 +397,76 @@ struct Notification {
     title: String,
     body: String,
     tone: Color32,
+}
+
+/// Transient notification card shown in the top-right corner.
+#[derive(Clone)]
+struct Toast {
+    id: u64,
+    title: String,
+    body: String,
+    tone: Color32,
+    started: f32,
+    until: f32,
+}
+
+/// Which mixer slider the pointer is dragging inside the tray popup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliderKind {
+    Volume,
+    Brightness,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OsdKind {
+    Volume,
+    Mute,
+    Brightness,
+}
+
+/// Short on-screen display shown after volume/brightness keys or drags.
+#[derive(Clone, Copy)]
+struct Osd {
+    kind: OsdKind,
+    value: u8,
+    available: bool,
+    until: f32,
+}
+
+/// Active Alt+Tab window switcher.
+#[derive(Clone)]
+struct SwitcherState {
+    items: Vec<u64>,
+    index: usize,
+}
+
+/// Snap target when a window is dragged (or pinned) against a screen edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapZone {
+    Left,
+    Right,
+    Top,
+    TopLeft,
+    TopRight,
+}
+
+impl SnapZone {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            SnapZone::Left => ("左半屏", "SNAP LEFT"),
+            SnapZone::Right => ("右半屏", "SNAP RIGHT"),
+            SnapZone::Top => ("最大化", "MAXIMIZE"),
+            SnapZone::TopLeft => ("左上", "TOP LEFT"),
+            SnapZone::TopRight => ("右上", "TOP RIGHT"),
+        }
+    }
+}
+
+/// Active Shift+PrintScreen region selection.
+#[derive(Clone)]
+struct RegionSelect {
+    start: Option<Pos2>,
+    current: Pos2,
 }
 
 /// A directory to descend into or an image that can be applied.
@@ -461,7 +562,9 @@ pub struct Hud {
     last_time: f32,
     fps: f32,
     telemetry: Telemetry,
-    metrics: MetricsSnapshot,
+    metrics: Arc<MetricsSnapshot>,
+    /// Latest Wayland window list, refreshed once per frame in `draw_windows`.
+    windows_cache: Vec<WindowInfo>,
     terminal: Option<Terminal>,
     input: Input,
     pressed: HashSet<u16>,
@@ -484,6 +587,8 @@ pub struct Hud {
     apps: Vec<AppEntry>,
     app_icons: Vec<Option<TextureHandle>>,
     app_icons_ready: bool,
+    /// Background icon rasteriser (PNG/SVG decoding runs off the render thread).
+    app_icon_rx: Option<Receiver<IconChunk>>,
     /// Shortcuts shown in the bottom-left dock (applications plus trash/home).
     dock: Vec<DockItem>,
     /// Dock slot of each drawn icon.
@@ -495,11 +600,29 @@ pub struct Hud {
     /// Application index mapped to each live window, for status bar task icons.
     window_apps: HashMap<u64, usize>,
     /// Application that was just launched and should claim the next new window.
-    pending_app: Option<usize>,
+    pending_apps: VecDeque<usize>,
+    /// Active virtual desktop (0..WORKSPACES).
+    active_workspace: usize,
+    /// Windows ordered by most recent focus, for Alt+Tab.
+    recent_windows: VecDeque<u64>,
+    /// Active Alt+Tab switcher overlay.
+    switcher: Option<SwitcherState>,
+    switcher_hits: Vec<(usize, Rect)>,
+    alt_down: bool,
+    mod_shift: bool,
+    mod_ctrl: bool,
+    mod_alt: bool,
+    /// Last titlebar click for double-click maximize.
+    titlebar_click: Option<(u64, f32)>,
+    /// Shift+PrintScreen region-capture overlay and pending crop request.
+    region_select: Option<RegionSelect>,
+    screenshot_region_request: Option<(u32, u32, u32, u32)>,
     start_open: bool,
     start_rect: Rect,
     start_query: String,
     start_category: usize,
+    start_selected: usize,
+    start_run_hit: Rect,
     start_category_hits: Vec<(usize, Rect)>,
     /// Category sidebar built from the desktop environment's menu.
     app_groups: Vec<AppGroup>,
@@ -558,7 +681,38 @@ pub struct Hud {
     notif_rect: Rect,
     notif_close: Rect,
     notif_clear: Rect,
+    notif_dnd: Rect,
     notif_scroll: usize,
+    /// Audio mixer, battery/backlight and D-Bus notification feed.
+    audio: Audio,
+    power: Power,
+    notify_rx: Receiver<NotifyEvent>,
+    /// Transient top-right notification cards and their clickable rects.
+    toasts: VecDeque<Toast>,
+    toast_seq: u64,
+    toast_hits: Vec<(u64, Rect)>,
+    /// Volume/brightness on-screen display shown briefly after a change.
+    osd: Option<Osd>,
+    /// Offscreen renderer size, needed to convert capture regions.
+    physical_size: (u32, u32),
+    /// Tray slider rects and the slider currently dragged by the pointer.
+    tray_volume_slider: Rect,
+    tray_brightness_slider: Rect,
+    tray_mute: Rect,
+    tray_drag: Option<SliderKind>,
+    tray_drag_value: Option<u8>,
+    pointer_down: bool,
+    /// True while a slide-in hint is armed after a system event.
+    low_battery_warned: bool,
+    /// Last input timestamp for the idle auto-lock timer.
+    last_activity: f32,
+    /// Clock popup state (month view, anchors, month navigation hits).
+    calendar_open: bool,
+    calendar_anchor: Rect,
+    calendar_rect: Rect,
+    calendar_prev: Rect,
+    calendar_next: Rect,
+    calendar_month: (i32, u32),
     /// Session power menu opened from the status bar.
     power_open: bool,
     /// Set while a shutdown/reboot waits for confirmation.
@@ -607,12 +761,17 @@ pub struct Hud {
     lock_user_field: Rect,
     lock_field: Rect,
     lock_unlock: Rect,
+    lock_user_chips: Vec<(String, Rect)>,
     lock_since: f32,
     center_rect: Rect,
     super_down: bool,
     super_used: bool,
     cursor_kind: CursorKind,
     cursor_style: CursorStyle,
+    /// Captured PNG cursor sprite sheets (outline / solid × kinds).
+    cursor_atlas: CursorAtlas,
+    /// Timestamp until which the cursor counts as moving (drives animation speed).
+    cursor_moving_until: f32,
     /// True while the main loop is recording; draws the REC badge.
     recording: bool,
     record_since: f32,
@@ -630,6 +789,8 @@ impl Hud {
         // XDG_RUNTIME_DIR / WAYLAND_DISPLAY.
         let wayland = Wayland::start();
         ensure_session_bus();
+        let (notify_tx, notify_rx) = mpsc::channel();
+        notify::start(notify_tx);
         let mut apps = discover();
         let app_groups = discover_groups(&mut apps, i18n::lang() == i18n::Lang::Zh);
         let app_icons = vec![None; apps.len()];
@@ -666,7 +827,8 @@ impl Hud {
             last_time: 0.0,
             fps: 0.0,
             telemetry: Telemetry::start(),
-            metrics: MetricsSnapshot::default(),
+            metrics: Arc::new(MetricsSnapshot::default()),
+            windows_cache: Vec::new(),
             terminal: Terminal::spawn(80, 24),
             input: Input::start(),
             pressed: HashSet::new(),
@@ -688,17 +850,31 @@ impl Hud {
             apps,
             app_icons,
             app_icons_ready: false,
+            app_icon_rx: None,
             dock,
             dock_rects: Vec::new(),
             icon_drag: None,
             launcher_offset: 0,
             launcher_rect: Rect::NOTHING,
             window_apps: HashMap::new(),
-            pending_app: None,
+            pending_apps: VecDeque::new(),
+            active_workspace: (settings.workspace as usize).min(WORKSPACES - 1),
+            recent_windows: VecDeque::new(),
+            switcher: None,
+            switcher_hits: Vec::new(),
+            alt_down: false,
+            mod_shift: false,
+            mod_ctrl: false,
+            mod_alt: false,
+            titlebar_click: None,
+            region_select: None,
+            screenshot_region_request: None,
             start_open: false,
             start_rect: Rect::NOTHING,
             start_query: String::new(),
             start_category: 0,
+            start_selected: 0,
+            start_run_hit: Rect::NOTHING,
             start_category_hits: Vec::new(),
             app_groups,
             start_category_scroll: 0,
@@ -747,7 +923,30 @@ impl Hud {
             notif_rect: Rect::NOTHING,
             notif_close: Rect::NOTHING,
             notif_clear: Rect::NOTHING,
+            notif_dnd: Rect::NOTHING,
             notif_scroll: 0,
+            audio: Audio::start(),
+            power: Power::start(),
+            notify_rx,
+            toasts: VecDeque::new(),
+            toast_seq: 0,
+            toast_hits: Vec::new(),
+            osd: None,
+            physical_size: (0, 0),
+            tray_volume_slider: Rect::NOTHING,
+            tray_brightness_slider: Rect::NOTHING,
+            tray_mute: Rect::NOTHING,
+            tray_drag: None,
+            tray_drag_value: None,
+            pointer_down: false,
+            low_battery_warned: false,
+            last_activity: 0.0,
+            calendar_open: false,
+            calendar_anchor: Rect::NOTHING,
+            calendar_rect: Rect::NOTHING,
+            calendar_prev: Rect::NOTHING,
+            calendar_next: Rect::NOTHING,
+            calendar_month: (0, 0),
             power_open: false,
             power_confirm: None,
             power_anchor: Rect::NOTHING,
@@ -793,12 +992,15 @@ impl Hud {
             lock_user_field: Rect::NOTHING,
             lock_field: Rect::NOTHING,
             lock_unlock: Rect::NOTHING,
+            lock_user_chips: Vec::new(),
             lock_since: -10.0,
             center_rect: Rect::NOTHING,
             super_down: false,
             super_used: false,
             cursor_kind: CursorKind::Arrow,
             cursor_style,
+            cursor_atlas: CursorAtlas::new(),
+            cursor_moving_until: 0.0,
             recording: false,
             record_since: 0.0,
             record_toggle: false,
@@ -934,14 +1136,35 @@ impl Hud {
         self.last_time = time;
 
         if self.telemetry.poll() {
-            self.metrics = self.telemetry.latest().clone();
+            self.metrics = Arc::new(self.telemetry.latest().clone());
         }
+        self.physical_size = (
+            (width as f32 * scale).round() as u32,
+            (height as f32 * scale).round() as u32,
+        );
         self.poll_wifi();
         if time - self.files_at > 3.0 {
             self.refresh_files();
             self.files_at = time;
         }
         self.poll_unlock();
+        self.pump_notify_events();
+        self.toasts.retain(|toast| toast.until > time);
+        if self.osd.is_some_and(|osd| osd.until <= time) {
+            self.osd = None;
+        }
+        let power_state = self.power.snapshot();
+        self.check_battery(&power_state);
+        // Idle auto-lock: any input event refreshes `last_activity`.
+        if !self.lock.active
+            && self.settings.auto_lock > 0
+            && self.last_activity > 0.0
+            && time - self.last_activity >= self.settings.auto_lock as f32 * 60.0
+            && self.drag.is_none()
+            && self.region_select.is_none()
+        {
+            self.lock_session();
+        }
 
         let wl_active = self
             .wayland
@@ -949,7 +1172,19 @@ impl Hud {
             .is_some_and(|wayland| wayland.has_windows());
 
         for event in self.input.poll() {
+            self.last_activity = time;
             match event {
+                InputEvent::Modifiers { shift, ctrl, alt } => {
+                    let alt_released = self.mod_alt && !alt;
+                    self.mod_shift = shift;
+                    self.mod_ctrl = ctrl;
+                    self.mod_alt = alt;
+                    self.alt_down = alt;
+                    if alt_released && self.switcher.is_some() {
+                        self.confirm_switcher();
+                    }
+                    continue;
+                }
                 InputEvent::Bytes(bytes) => {
                     if self.lock.active {
                         // Ignore keystrokes still in flight from the shortcut
@@ -990,15 +1225,19 @@ impl Hud {
                         }
                         continue;
                     }
+                    if self.region_select.is_some() {
+                        continue;
+                    }
                     if self.start_open {
                         for byte in bytes {
                             if (byte.is_ascii_graphic() || byte == b' ')
-                                && self.start_query.len() < 32
+                                && self.start_query.len() < 64
                             {
                                 self.start_query.push(byte as char);
                             }
                         }
                         self.start_scroll = 0;
+                        self.start_selected = 0;
                         continue;
                     }
                     if !wl_active && let Some(terminal) = self.terminal.as_mut() {
@@ -1052,9 +1291,58 @@ impl Hud {
                         }
                         continue;
                     }
-                    // PrintScreen captures the composited frame as a PNG.
+                    if self.region_select.is_some() {
+                        if pressed {
+                            self.region_select = None;
+                        }
+                        continue;
+                    }
+                    if self.switcher.is_some() {
+                        if pressed {
+                            match code {
+                                15 => self.advance_switcher(self.mod_shift),
+                                28 => self.confirm_switcher(),
+                                1 => self.switcher = None,
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if self.alt_down && pressed {
+                        if code == 15 {
+                            self.open_switcher(self.mod_shift);
+                            continue;
+                        }
+                        if code == 60 {
+                            self.open_run_dialog();
+                            continue;
+                        }
+                    }
+                    if pressed && matches!(code, 113 | 114 | 115 | 224 | 225) {
+                        self.handle_media_key(code);
+                        continue;
+                    }
+                    // PrintScreen captures the frame; Shift+PrintScreen opens
+                    // the interactive region selector.
                     if pressed && code == 99 {
-                        self.screenshot_requested = true;
+                        let shift = self.mod_shift;
+                        if shift {
+                            let cursor = self.cursor.unwrap_or(pos2(
+                                self.screen_size.0 * 0.5,
+                                self.screen_size.1 * 0.5,
+                            ));
+                            self.region_select = Some(RegionSelect {
+                                start: None,
+                                current: cursor,
+                            });
+                            self.start_open = false;
+                            self.tray_open = false;
+                            self.power_open = false;
+                            self.notif_open = false;
+                            self.calendar_open = false;
+                        } else {
+                            self.screenshot_requested = true;
+                        }
                         continue;
                     }
                     if self.tm_open {
@@ -1065,6 +1353,10 @@ impl Hud {
                     }
                     if self.notif_open && pressed && code == 1 {
                         self.notif_open = false;
+                        continue;
+                    }
+                    if self.calendar_open && pressed && code == 1 {
+                        self.calendar_open = false;
                         continue;
                     }
                     if self.wifi_open {
@@ -1116,7 +1408,7 @@ impl Hud {
                     }
                     if pressed && self.super_down {
                         self.super_used = true;
-                        if code == 38 {
+                        if code == 38 || code == 30 {
                             self.lock_session();
                             continue;
                         }
@@ -1134,6 +1426,32 @@ impl Hud {
                         }
                         if code == 19 {
                             self.record_toggle = true;
+                            continue;
+                        }
+                        if (2..=5).contains(&code) {
+                            let shift = self.mod_shift;
+                            let index = (code - 2) as usize;
+                            if shift {
+                                self.move_focused_to_workspace(index);
+                            } else {
+                                self.switch_workspace(index);
+                            }
+                            continue;
+                        }
+                        match code {
+                            105 => self.snap_focused(SnapZone::Left),
+                            106 => self.snap_focused(SnapZone::Right),
+                            103 => self.snap_focused(SnapZone::Top),
+                            108 => self.restore_or_minimize_focused(),
+                            32 => self.toggle_show_desktop(),
+                            50 => self.minimize_focused(),
+                            16 => self.close_focused(),
+                            18 => {
+                                let _ = self.launch_named("thunar") || self.launch_named("file");
+                            }
+                            _ => {}
+                        }
+                        if matches!(code, 105 | 106 | 103 | 108 | 32 | 50 | 16 | 18) {
                             continue;
                         }
                     }
@@ -1160,9 +1478,23 @@ impl Hud {
                                 14 => {
                                     self.start_query.pop();
                                     self.start_scroll = 0;
+                                    self.start_selected = 0;
+                                }
+                                103 => {
+                                    self.start_selected = self.start_selected.saturating_sub(1);
+                                }
+                                108 => {
+                                    let count = self.filtered_apps().len();
+                                    if self.start_selected + 1 < count {
+                                        self.start_selected += 1;
+                                    }
                                 }
                                 28 => {
-                                    if let Some(index) = self.filtered_apps().first().copied() {
+                                    if let Some(command) = self.start_command() {
+                                        self.launch_shell_command(&command);
+                                    } else if let Some(index) =
+                                        self.filtered_apps().get(self.start_selected).copied()
+                                    {
                                         self.launch_app(index);
                                     }
                                     self.start_open = false;
@@ -1191,6 +1523,10 @@ impl Hud {
                         cursor.x = (cursor.x + dx as f32).clamp(0.0, width);
                         cursor.y = (cursor.y + dy as f32).clamp(0.0, height);
                     }
+                    if dx != 0 || dy != 0 {
+                        self.cursor_moving_until = time + 0.16;
+                    }
+                    self.pointer_moved(time);
                     if wl_active
                         && let (Some(wayland), Some(cursor)) = (self.wayland.as_ref(), self.cursor)
                     {
@@ -1202,7 +1538,15 @@ impl Hud {
                 }
                 InputEvent::PointerAbs { x, y } => {
                     let (width, height) = self.screen_size;
-                    self.cursor = Some(pos2(x * width, y * height));
+                    let next = pos2(x * width, y * height);
+                    if self
+                        .cursor
+                        .is_some_and(|previous| (previous - next).length() > 0.4)
+                    {
+                        self.cursor_moving_until = time + 0.16;
+                    }
+                    self.cursor = Some(next);
+                    self.pointer_moved(time);
                     if wl_active
                         && let (Some(wayland), Some(cursor)) = (self.wayland.as_ref(), self.cursor)
                     {
@@ -1213,7 +1557,11 @@ impl Hud {
                     }
                 }
                 InputEvent::Button { button, pressed } => {
+                    if button == 272 {
+                        self.pointer_down = pressed;
+                    }
                     if self.lock.active {
+                        self.pointer_down = false;
                         if button == 272
                             && pressed
                             && let Some(cursor) = self.cursor
@@ -1224,12 +1572,35 @@ impl Hud {
                                 self.lock.focus = LockField::Password;
                             } else if self.lock_unlock.contains(cursor) {
                                 self.submit_unlock();
+                            } else if let Some((user, _)) = self
+                                .lock_user_chips
+                                .iter()
+                                .find(|(_, rect)| rect.contains(cursor))
+                            {
+                                self.lock.username = user.clone();
+                                self.lock.focus = LockField::Password;
+                                self.lock.error = None;
+                            }
+                        }
+                        continue;
+                    }
+                    if self.region_select.is_some() {
+                        if button == 272
+                            && let Some(cursor) = self.cursor
+                        {
+                            if pressed {
+                                self.region_select = Some(RegionSelect {
+                                    start: Some(cursor),
+                                    current: cursor,
+                                });
+                            } else {
+                                self.finish_region_select();
                             }
                         }
                         continue;
                     }
                     if button == 273 {
-                        if self.map_open || self.power_open {
+                        if self.map_open || self.power_open || self.switcher.is_some() {
                             continue;
                         }
                         if pressed
@@ -1269,7 +1640,17 @@ impl Hud {
                     } else {
                         let captured = self.ui_capture;
                         self.ui_capture = false;
+                        if let Some(kind) = self.tray_drag.take() {
+                            self.apply_slider(kind, cursor.x, time, true);
+                            self.tray_drag_value = None;
+                        }
                         if let Some(drag) = self.drag.take() {
+                            if drag.mode == DragMode::Move
+                                && let Some(zone) =
+                                    snap_zone(cursor, screen_bounds(self.screen_size))
+                            {
+                                self.apply_snap(drag.id, zone);
+                            }
                             self.remember_window(drag.id);
                             self.synced_windows.remove(&drag.id);
                         }
@@ -1301,6 +1682,10 @@ impl Hud {
                     }
                 }
                 InputEvent::Wheel { delta } => {
+                    if self.region_select.is_some() || self.switcher.is_some() || self.calendar_open
+                    {
+                        continue;
+                    }
                     // The wallpaper picker is the topmost surface while open.
                     if let Some(picker) = self.wallpaper_picker.as_mut()
                         && let Some(cursor) = self.cursor
@@ -1349,11 +1734,21 @@ impl Hud {
                         self.pin_scroll = next.clamp(0, max as i64) as usize;
                         continue;
                     }
-                    // The tray popup ignores the wheel entirely.
+                    // Wheel over the tray adjusts volume or brightness.
                     if self.tray_open
                         && let Some(cursor) = self.cursor
                         && self.tray_rect.contains(cursor)
                     {
+                        if self.tray_volume_slider.width() > 0.0
+                            && cursor.y < self.tray_brightness_slider.min.y
+                        {
+                            if self.audio.snapshot().available {
+                                let value = self.audio.step(delta as i16 * 5);
+                                self.show_osd(OsdKind::Volume, value, true);
+                            }
+                        } else if let Some(value) = self.power.step_brightness(delta as i16 * 5) {
+                            self.show_osd(OsdKind::Brightness, value, true);
+                        }
                         continue;
                     }
                     // Scroll inside an application window goes to the client,
@@ -1438,14 +1833,19 @@ impl Hud {
             }
         }
         if wl_active && self.wl_focus.is_none() {
-            self.wl_focus = visible_windows(
-                self.wayland
-                    .as_ref()
-                    .map(|wayland| wayland.window_infos())
-                    .unwrap_or_default(),
-            )
-            .first()
-            .map(|info| info.id);
+            let infos = self
+                .wayland
+                .as_ref()
+                .map(|wayland| wayland.window_infos())
+                .unwrap_or_default();
+            let mut focus = self.first_window_on_workspace(self.active_workspace);
+            if focus.is_none() && self.win_states.is_empty() {
+                focus = visible_windows(infos.clone())
+                    .into_iter()
+                    .find(|info| info.overlay.is_none())
+                    .map(|info| info.id);
+            }
+            self.wl_focus = focus;
             if let Some(focus) = self.wl_focus
                 && let Some(wayland) = self.wayland.as_ref()
             {
@@ -1456,7 +1856,19 @@ impl Hud {
             self.wl_mods = 0;
         }
         if wl_active && let Some(wayland) = self.wayland.as_ref() {
-            let mask = modifier_mask(&self.pressed);
+            let mut mask = 0u32;
+            if self.mod_shift {
+                mask |= 1;
+            }
+            if self.mod_ctrl {
+                mask |= 4;
+            }
+            if self.mod_alt {
+                mask |= 8;
+            }
+            if self.pressed.contains(&125) || self.pressed.contains(&126) {
+                mask |= 64;
+            }
             if mask != self.wl_mods {
                 self.wl_mods = mask;
                 wayland.submit(WlInput::Modifiers { mask });
@@ -1465,8 +1877,17 @@ impl Hud {
         if let Some(terminal) = self.terminal.as_mut() {
             terminal.poll();
         }
+        if let Some(focus) = self.wl_focus
+            && self.recent_windows.front().copied() != Some(focus)
+        {
+            self.recent_windows.retain(|id| *id != focus);
+            self.recent_windows.push_front(focus);
+            self.recent_windows.truncate(16);
+        }
 
         let painter = ui.painter();
+        let ctx = ui.ctx().clone();
+        self.cursor_atlas.ensure(&ctx);
         let w = width as f32;
         let h = height as f32;
         self.screen_size = (w, h);
@@ -1476,18 +1897,21 @@ impl Hud {
         if self.lock.active {
             self.draw_lock_screen(painter, w, h, time);
             if let Some(cursor) = self.cursor {
-                draw_cursor(
+                let moving = time < self.cursor_moving_until;
+                self.cursor_atlas.draw(
                     painter,
                     cursor,
                     self.cursor_kind,
-                    self.settings.cursor_scale,
                     self.cursor_style,
+                    self.settings.cursor_scale,
+                    time,
+                    self.settings.cursor_animation,
+                    moving,
                 );
             }
             return;
         }
-        let metrics = self.metrics.clone();
-        let ctx = ui.ctx().clone();
+        let metrics = Arc::clone(&self.metrics);
         self.ensure_app_icons(&ctx);
         self.ensure_wallpaper(&ctx);
         self.thumb_budget = 3;
@@ -1509,7 +1933,15 @@ impl Hud {
             );
         }
 
-        draw_topbar(painter, w, &metrics, self.fps);
+        draw_topbar(
+            painter,
+            w,
+            &metrics,
+            self.fps,
+            self.active_workspace,
+            self.settings.dnd,
+            self.settings.night_light,
+        );
         if self.recording {
             draw_recording_badge(
                 painter,
@@ -1521,8 +1953,8 @@ impl Hud {
 
         // Status bars can be enabled on any combination of edges. Their rects
         // are computed first so the HUD panels shrink around them.
-        const BAR: f32 = 32.0;
-        const BAR_MARGIN: f32 = 5.0;
+        const BAR: f32 = STATUS_BAR_HEIGHT;
+        const BAR_MARGIN: f32 = STATUS_BAR_MARGIN;
         let gap = 10.0;
         let edges = self.settings.bar_edges();
         let has_top = edges.contains(&BarEdge::Top);
@@ -1719,10 +2151,10 @@ impl Hud {
         self.launcher_rect = launcher_rect;
         self.draw_launcher(painter, launcher_rect);
 
-        // Application windows cover the whole screen; the HUD bars are drawn
-        // on top of them so the status bars stay available when an app is
-        // maximised.
-        let window_area = Rect::from_min_size(Pos2::ZERO, vec2(w, h));
+        // Application windows float inside the space between the top bar and
+        // the enabled status bars, so snapped/maximised windows never cover
+        // the HUD chrome.
+        let window_area = window_work_area((w, h), &self.settings);
         self.draw_windows(ui, painter, window_area);
 
         if !self.status_bars.is_empty() && self.status_logo.is_none() {
@@ -1734,13 +2166,19 @@ impl Hud {
                 egui::TextureOptions::LINEAR,
             ));
         }
-        let windows = self
-            .wayland
-            .as_ref()
-            .map(|wayland| visible_windows(wayland.window_infos()))
-            .unwrap_or_default();
+        let windows: Vec<WindowInfo> = self
+            .windows_cache
+            .iter()
+            .filter(|info| {
+                self.win_states
+                    .get(&info.id)
+                    .is_none_or(|state| state.workspace == self.active_workspace)
+            })
+            .cloned()
+            .collect();
         let pinned = self.pinned_indices();
         let unread = self.notif_unread;
+        let audio_state = self.audio.snapshot();
         let mut drawn = Vec::with_capacity(self.status_bars.len());
         for slot in &self.status_bars {
             let mut hits = if slot.pos.horizontal() {
@@ -1758,6 +2196,11 @@ impl Hud {
                     self.wl_focus,
                     &self.window_apps,
                     unread,
+                    &audio_state,
+                    &power_state,
+                    &net,
+                    self.settings.dnd,
+                    self.active_workspace,
                 )
             } else {
                 draw_statusbar_v(
@@ -1773,6 +2216,11 @@ impl Hud {
                     self.wl_focus,
                     &self.window_apps,
                     unread,
+                    &audio_state,
+                    &power_state,
+                    &net,
+                    self.settings.dnd,
+                    self.active_workspace,
                 )
             };
             hits.pos = slot.pos;
@@ -1787,9 +2235,10 @@ impl Hud {
         self.draw_context_menu(painter);
         self.draw_settings(painter, w, h);
         self.draw_wallpaper_picker(painter, w, h);
-        self.draw_tray(painter, window_area);
+        self.draw_tray(painter, window_area, &audio_state, &power_state, &net);
         self.draw_wifi_panel(painter, window_area, time);
         self.draw_notif_panel(painter, window_area);
+        self.draw_calendar(painter, window_area);
         self.draw_power(painter, window_area);
         self.draw_task_manager(painter, window_area);
         if self.map_open {
@@ -1804,40 +2253,103 @@ impl Hud {
         } else {
             self.map_hits = MapHits::default();
         }
+        self.draw_switcher(painter, window_area);
+        self.draw_region_select(painter, window_area);
+        self.draw_osd(painter, window_area, time);
+        self.draw_toasts(painter, w, time);
+        if self.settings.night_light {
+            painter.rect_filled(
+                window_area,
+                0.0,
+                Color32::from_rgba_unmultiplied(255, 138, 46, 18),
+            );
+        }
+        // Machines without a hardware backlight emulate brightness by dimming
+        // the whole compositor output.
+        if power_state.software
+            && let Some(brightness) = power_state.brightness
+            && brightness < 100
+        {
+            let alpha = ((100 - brightness) as f32 * 1.7).min(175.0) as u8;
+            painter.rect_filled(
+                window_area,
+                0.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, alpha),
+            );
+        }
 
         self.draw_drag_ghost(painter);
         self.cursor_kind = self.hover_cursor();
         if let Some(cursor) = self.cursor {
-            draw_cursor(
+            let moving = time < self.cursor_moving_until;
+            self.cursor_atlas.draw(
                 painter,
                 cursor,
                 self.cursor_kind,
-                self.settings.cursor_scale,
                 self.cursor_style,
+                self.settings.cursor_scale,
+                time,
+                self.settings.cursor_animation,
+                moving,
             );
         }
     }
 
-    /// Loads launcher/status-bar icons once.
+    /// Loads launcher/status-bar icons once, decoding PNG/SVG files on a
+    /// worker thread so hundreds of icons never stall the first frame.
     fn ensure_app_icons(&mut self, ctx: &egui::Context) {
         if self.app_icons_ready {
+            if let Some(rx) = self.app_icon_rx.as_ref() {
+                let mut finished = false;
+                for _ in 0..32 {
+                    match rx.try_recv() {
+                        Ok((index, width, height, pixels)) => {
+                            if index < self.app_icons.len() {
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [width, height],
+                                    &pixels,
+                                );
+                                self.app_icons[index] = Some(ctx.load_texture(
+                                    format!("app-icon-{index}"),
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                if finished {
+                    self.app_icon_rx = None;
+                }
+            }
             return;
         }
         self.app_icons_ready = true;
-        for (index, app) in self.apps.iter().enumerate() {
-            let Some(path) = app.icon.as_ref() else {
-                continue;
-            };
-            let Some((width, height, pixels)) = load_icon(path) else {
-                continue;
-            };
-            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
-            self.app_icons[index] = Some(ctx.load_texture(
-                format!("app-icon-{index}"),
-                image,
-                egui::TextureOptions::LINEAR,
-            ));
-        }
+        let items: Vec<(usize, PathBuf)> = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, app)| app.icon.clone().map(|path| (index, path)))
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        self.app_icon_rx = Some(rx);
+        std::thread::Builder::new()
+            .name("app-icons".into())
+            .spawn(move || {
+                for (index, path) in items {
+                    if let Some((width, height, pixels)) = load_icon(&path)
+                        && tx.send((index, width, height, pixels)).is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .ok();
     }
 
     /// Window chrome hit-testing. `Some(true)` means the HUD consumed the
@@ -1870,32 +2382,23 @@ impl Hud {
                         }
                     }
                     WinButton::Maximize => {
-                        let (width, height) = self.screen_size;
-                        let memory = self.win_memory.clone();
-                        if let Some(state) = self.win_states.get_mut(&frame.id) {
-                            state.maximized = !state.maximized;
-                            state.minimized = false;
-                            if !state.maximized && state.pos.is_none() {
-                                let size = memory.size.unwrap_or(vec2(width * 0.7, height * 0.58));
-                                let pos = memory.pos.unwrap_or(pos2(
-                                    (width - size.x) * 0.5,
-                                    (height - size.y) * 0.5,
-                                ));
-                                state.pos = Some(pos);
-                                state.size = Some(size);
-                            }
-                        }
-                        self.wl_focus = Some(frame.id);
-                        self.remember_window(frame.id);
-                        // Re-sync the client on the next draw, when the new
-                        // (maximised) frame geometry is known.
-                        self.synced_windows.remove(&frame.id);
+                        self.toggle_maximize(frame.id);
                     }
                 }
                 return Some(true);
             }
-            // The titlebar always moves the window; edges below it resize.
+            // The titlebar moves the window; a double click maximises it.
             if frame.titlebar.contains(cursor) {
+                let now = self.last_time;
+                if let Some((id, at)) = self.titlebar_click
+                    && id == frame.id
+                    && now - at < 0.4
+                {
+                    self.titlebar_click = None;
+                    self.toggle_maximize(frame.id);
+                    return Some(true);
+                }
+                self.titlebar_click = Some((frame.id, now));
                 let state = self.win_states.entry(frame.id).or_default();
                 state.aspect = frame.buf.y / frame.buf.x.max(1.0);
                 if state.size.is_none() {
@@ -2011,6 +2514,28 @@ impl Hud {
 
     /// Returns true when the click was consumed by HUD chrome.
     fn handle_hud_click(&mut self, cursor: Pos2) -> bool {
+        // The Alt+Tab switcher floats above every other surface.
+        if self.switcher.is_some() {
+            if let Some((index, _)) = self
+                .switcher_hits
+                .iter()
+                .find(|(_, rect)| rect.contains(cursor))
+                .copied()
+            {
+                self.select_switcher(index);
+            }
+            self.switcher = None;
+            return true;
+        }
+        if let Some((id, _)) = self
+            .toast_hits
+            .iter()
+            .find(|(_, rect)| rect.contains(cursor))
+            .copied()
+        {
+            self.toasts.retain(|toast| toast.id != id);
+            return true;
+        }
         // The wallpaper picker is modal and floats above the settings window.
         if self.wallpaper_picker.is_some() {
             if let Some(mut picker) = self.wallpaper_picker.take() {
@@ -2167,10 +2692,34 @@ impl Hud {
                 self.notif_scroll = 0;
                 return true;
             }
+            if self.notif_dnd.contains(cursor) {
+                self.settings.dnd = !self.settings.dnd;
+                if self.settings.dnd {
+                    self.notif_unread = 0;
+                    self.toasts.clear();
+                }
+                self.settings.save();
+                return true;
+            }
             if self.notif_rect.contains(cursor) {
                 return true;
             }
             self.notif_open = false;
+            return true;
+        }
+        if self.calendar_open {
+            if self.calendar_prev.contains(cursor) {
+                self.shift_calendar_month(-1);
+                return true;
+            }
+            if self.calendar_next.contains(cursor) {
+                self.shift_calendar_month(1);
+                return true;
+            }
+            if self.calendar_rect.contains(cursor) {
+                return true;
+            }
+            self.calendar_open = false;
             return true;
         }
         // Desktop context menu floats above windows.
@@ -2198,6 +2747,13 @@ impl Hud {
                             self.tray_open = false;
                             self.refresh_wallpapers();
                         }
+                        4 => {
+                            self.settings_open = true;
+                            self.settings_tab = 3;
+                            self.tray_open = false;
+                            self.refresh_wallpapers();
+                        }
+                        5 => self.toggle_show_desktop(),
                         _ => {
                             self.lock_session();
                         }
@@ -2217,6 +2773,13 @@ impl Hud {
                     self.start_scroll = 0;
                     return true;
                 }
+            }
+            if self.start_run_hit.contains(cursor) {
+                if let Some(command) = self.start_command() {
+                    self.launch_shell_command(&command);
+                }
+                self.start_open = false;
+                return true;
             }
             for (index, rect) in self.start_item_hits.clone() {
                 if rect.contains(cursor) {
@@ -2238,17 +2801,29 @@ impl Hud {
         }
         // System tray popup: it floats above the bars and the windows.
         if self.tray_open {
+            if self.tray_mute.contains(cursor) {
+                self.audio.toggle_mute();
+                let state = self.audio.snapshot();
+                self.show_osd(OsdKind::Mute, state.volume, state.available);
+                return true;
+            }
+            if self.tray_volume_slider.contains(cursor) {
+                self.tray_drag = Some(SliderKind::Volume);
+                self.tray_drag_value = None;
+                self.apply_slider(SliderKind::Volume, cursor.x, self.last_time, true);
+                return true;
+            }
+            if self.tray_brightness_slider.contains(cursor) {
+                self.tray_drag = Some(SliderKind::Brightness);
+                self.tray_drag_value = None;
+                self.apply_slider(SliderKind::Brightness, cursor.x, self.last_time, true);
+                return true;
+            }
             for (id, rect) in self.tray_app_hits.clone() {
                 if !rect.contains(cursor) {
                     continue;
                 }
-                if let Some(state) = self.win_states.get_mut(&id) {
-                    state.minimized = false;
-                }
-                self.wl_focus = Some(id);
-                if let Some(wayland) = self.wayland.as_ref() {
-                    wayland.submit(WlInput::Focus(Some(id)));
-                }
+                self.focus_window(id);
                 self.tray_open = false;
                 return true;
             }
@@ -2275,6 +2850,30 @@ impl Hud {
         // Windows are hit-tested after the HUD bars, which sit on top of them.
         let bars = self.status_bars.clone();
         for bar in &bars {
+            for (index, rect) in &bar.workspaces {
+                if rect.contains(cursor) {
+                    self.switch_workspace(*index);
+                    self.start_open = false;
+                    self.tray_open = false;
+                    self.power_open = false;
+                    self.notif_open = false;
+                    self.wifi_open = false;
+                    return true;
+                }
+            }
+            if bar.clock.contains(cursor) {
+                self.calendar_open = !self.calendar_open;
+                if self.calendar_open {
+                    self.calendar_anchor = bar.clock;
+                    self.calendar_month = current_year_month();
+                    self.start_open = false;
+                    self.tray_open = false;
+                    self.power_open = false;
+                    self.wifi_open = false;
+                    self.notif_open = false;
+                }
+                return true;
+            }
             if bar.wifi.contains(cursor) {
                 let anchor = bar.wifi;
                 if self.wifi_open && self.wifi_anchor == anchor {
@@ -2311,19 +2910,13 @@ impl Hud {
                 if !rect.contains(cursor) {
                     continue;
                 }
-                let id = *id;
-                if let Some(state) = self.win_states.get_mut(&id) {
-                    state.minimized = false;
-                }
-                self.wl_focus = Some(id);
-                if let Some(wayland) = self.wayland.as_ref() {
-                    wayland.submit(WlInput::Focus(Some(id)));
-                }
+                self.focus_window(*id);
                 return true;
             }
             if bar.tray.contains(cursor) {
                 self.tray_open = true;
                 self.tray_anchor = bar.tray;
+                self.audio.refresh();
                 self.start_open = false;
                 self.power_open = false;
                 self.wifi_open = false;
@@ -2377,16 +2970,7 @@ impl Hud {
                 }
             }
             if bar.show_desktop.contains(cursor) {
-                let any_visible = self.win_states.values().any(|state| !state.minimized);
-                for state in self.win_states.values_mut() {
-                    state.minimized = any_visible;
-                }
-                if any_visible {
-                    self.wl_focus = None;
-                }
-                if let Some(wayland) = self.wayland.as_ref() {
-                    wayland.submit(WlInput::Focus(self.wl_focus));
-                }
+                self.toggle_show_desktop();
                 return true;
             }
             for (index, rect) in &bar.pinned {
@@ -2548,7 +3132,10 @@ impl Hud {
             return;
         }
         app.launch();
-        self.pending_app = Some(index);
+        self.pending_apps.push_back(index);
+        if self.pending_apps.len() > 6 {
+            self.pending_apps.pop_front();
+        }
         self.notify("APP LAUNCHED", &name, THEME.accent);
     }
 
@@ -2943,6 +3530,7 @@ impl Hud {
     fn draw_start_menu(&mut self, painter: &Painter, w: f32, h: f32, bottom: f32, left: f32) {
         self.start_category_hits.clear();
         self.start_item_hits.clear();
+        self.start_run_hit = Rect::NOTHING;
         if !self.start_open {
             self.start_rect = Rect::NOTHING;
             return;
@@ -3077,84 +3665,170 @@ impl Hud {
         }
 
         let filtered = self.filtered_apps();
+        let command = self.start_command();
         let row_height = 26.0;
         let rows = ((list.height() / row_height).floor() as usize).max(1);
         self.start_rows = rows;
         let max_scroll = filtered.len().saturating_sub(rows);
-        self.start_scroll = self.start_scroll.min(max_scroll);
-        if filtered.is_empty() {
-            painter.text(
-                list.center(),
-                Align2::CENTER_CENTER,
-                "NO MATCH",
-                FontId::monospace(9.0),
-                THEME.muted,
-            );
+        if !filtered.is_empty() {
+            self.start_selected = self.start_selected.min(filtered.len() - 1);
+            if self.start_selected < self.start_scroll {
+                self.start_scroll = self.start_selected;
+            }
+            if self.start_selected >= self.start_scroll + rows {
+                self.start_scroll = self.start_selected + 1 - rows;
+            }
+        } else {
+            self.start_selected = 0;
         }
-        for (slot, index) in filtered
-            .iter()
-            .enumerate()
-            .skip(self.start_scroll)
-            .take(rows)
-        {
-            let app = &self.apps[*index];
-            let cell = Rect::from_min_size(
-                pos2(
-                    list.min.x,
-                    list.min.y + (slot - self.start_scroll) as f32 * row_height,
-                ),
-                vec2(list.width(), row_height),
-            );
+        self.start_scroll = self.start_scroll.min(max_scroll);
+        if let Some(command) = command.as_deref() {
+            let cell = Rect::from_min_size(list.min, vec2(list.width(), row_height));
             let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
-            if hovered {
-                painter.rect_filled(cell.shrink(1.0), 3.0, THEME.panel_alt);
-            }
-            let icon = Rect::from_min_size(
-                pos2(cell.min.x + 4.0, cell.center().y - 8.0),
-                vec2(16.0, 16.0),
+            painter.rect_filled(
+                cell.shrink(1.0),
+                3.0,
+                if hovered {
+                    THEME.panel_alt
+                } else {
+                    THEME.panel
+                },
             );
-            match self.app_icons.get(*index).and_then(|icon| icon.as_ref()) {
-                Some(texture) => {
-                    painter.image(
-                        texture.id(),
-                        icon,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                None => {
-                    painter.text(
-                        icon.center(),
-                        Align2::CENTER_CENTER,
-                        app.name.chars().next().unwrap_or('?').to_string(),
-                        FontId::monospace(10.0),
-                        THEME.accent,
-                    );
-                }
-            }
+            painter.rect_stroke(
+                cell.shrink(1.0),
+                3.0,
+                Stroke::new(1.0, THEME.accent),
+                StrokeKind::Inside,
+            );
             painter.text(
-                pos2(cell.min.x + 26.0, cell.center().y),
+                pos2(cell.min.x + 8.0, cell.center().y),
                 Align2::LEFT_CENTER,
-                clamp_text(&app.name, 24),
+                ">_",
+                FontId::monospace(10.0),
+                THEME.accent,
+            );
+            painter.text(
+                pos2(cell.min.x + 30.0, cell.center().y),
+                Align2::LEFT_CENTER,
+                clamp_text(&format!("RUN // {command}"), 34),
                 FontId::monospace(9.0),
-                if hovered { THEME.accent } else { THEME.text },
+                THEME.accent,
             );
             painter.text(
                 pos2(cell.max.x - 6.0, cell.center().y),
                 Align2::RIGHT_CENTER,
-                clamp_text(&app.category, 14),
+                "ENTER",
                 FontId::monospace(7.0),
                 THEME.muted,
             );
-            self.start_item_hits.push((*index, cell));
+            self.start_run_hit = cell;
+        } else if filtered.is_empty() {
+            let message = if self.start_query.trim_start().starts_with('>') {
+                tr("输入命令 · ENTER 运行", "TYPE A COMMAND · ENTER RUN")
+            } else {
+                "NO MATCH"
+            };
+            painter.text(
+                list.center(),
+                Align2::CENTER_CENTER,
+                message,
+                FontId::monospace(9.0),
+                THEME.muted,
+            );
+        }
+        if command.is_none() {
+            for (slot, index) in filtered
+                .iter()
+                .enumerate()
+                .skip(self.start_scroll)
+                .take(rows)
+            {
+                let app = &self.apps[*index];
+                let cell = Rect::from_min_size(
+                    pos2(
+                        list.min.x,
+                        list.min.y + (slot - self.start_scroll) as f32 * row_height,
+                    ),
+                    vec2(list.width(), row_height),
+                );
+                let selected = slot == self.start_selected;
+                let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
+                if selected {
+                    painter.rect_filled(cell.shrink(1.0), 3.0, THEME.panel_alt);
+                    painter.rect_stroke(
+                        cell.shrink(1.0),
+                        3.0,
+                        Stroke::new(1.0, THEME.accent_dim),
+                        StrokeKind::Inside,
+                    );
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            cell.min + vec2(1.0, 4.0),
+                            vec2(2.0, cell.height() - 8.0),
+                        ),
+                        0.0,
+                        THEME.accent,
+                    );
+                } else if hovered {
+                    painter.rect_filled(cell.shrink(1.0), 3.0, THEME.panel_alt);
+                }
+                let icon = Rect::from_min_size(
+                    pos2(cell.min.x + 4.0, cell.center().y - 8.0),
+                    vec2(16.0, 16.0),
+                );
+                match self.app_icons.get(*index).and_then(|icon| icon.as_ref()) {
+                    Some(texture) => {
+                        painter.image(
+                            texture.id(),
+                            icon,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    None => {
+                        painter.text(
+                            icon.center(),
+                            Align2::CENTER_CENTER,
+                            app.name.chars().next().unwrap_or('?').to_string(),
+                            FontId::monospace(10.0),
+                            THEME.accent,
+                        );
+                    }
+                }
+                painter.text(
+                    pos2(cell.min.x + 26.0, cell.center().y),
+                    Align2::LEFT_CENTER,
+                    clamp_text(&app.name, 24),
+                    FontId::monospace(9.0),
+                    if selected || hovered {
+                        THEME.accent
+                    } else {
+                        THEME.text
+                    },
+                );
+                painter.text(
+                    pos2(cell.max.x - 6.0, cell.center().y),
+                    Align2::RIGHT_CENTER,
+                    clamp_text(&app.category, 14),
+                    FontId::monospace(7.0),
+                    THEME.muted,
+                );
+                self.start_item_hits.push((*index, cell));
+            }
         }
 
         painter.text(
             pos2(rect.min.x + 12.0, rect.max.y - 6.0),
             Align2::LEFT_BOTTOM,
             pick(
-                format!("{} APPS  ·  WIN 切换  ·  ESC 关闭", filtered.len()),
-                format!("{} APPS  ·  WIN SWITCH  ·  ESC CLOSE", filtered.len()),
+                format!(
+                    "{} 应用 · ↑↓ 选择 · ENTER 运行 · ALT+F2 命令",
+                    filtered.len()
+                ),
+                format!(
+                    "{} APPS · ↑↓ SELECT · ENTER RUN · ALT+F2 CMD",
+                    filtered.len()
+                ),
             ),
             FontId::monospace(7.5),
             THEME.muted,
@@ -3172,9 +3846,11 @@ impl Hud {
             tr("文件管理器", "File manager"),
             tr("开始菜单", "Start menu"),
             tr("设置", "Settings"),
+            tr("更换壁纸", "Change wallpaper"),
+            tr("显示桌面", "Show desktop"),
             tr("锁定屏幕", "Lock screen"),
         ];
-        let width = 150.0;
+        let width = 160.0;
         let height = items.len() as f32 * 24.0 + 8.0;
         let (screen_w, screen_h) = self.screen_size;
         let mut pos = self.context_pos;
@@ -3589,8 +4265,44 @@ impl Hud {
                         ),
                     ],
                 );
+                self.setting_row(
+                    painter,
+                    content,
+                    3,
+                    tr("夜间模式", "NIGHT LIGHT"),
+                    &[
+                        (
+                            tr("开", "ON"),
+                            self.settings.night_light,
+                            SettingAction::NightLight(true),
+                        ),
+                        (
+                            tr("关", "OFF"),
+                            !self.settings.night_light,
+                            SettingAction::NightLight(false),
+                        ),
+                    ],
+                );
+                self.setting_row(
+                    painter,
+                    content,
+                    4,
+                    tr("光标动态", "CURSOR MOTION"),
+                    &[
+                        (
+                            tr("开", "ON"),
+                            self.settings.cursor_animation,
+                            SettingAction::CursorAnimation(true),
+                        ),
+                        (
+                            tr("关", "OFF"),
+                            !self.settings.cursor_animation,
+                            SettingAction::CursorAnimation(false),
+                        ),
+                    ],
+                );
                 painter.text(
-                    pos2(content.min.x, content.min.y + 124.0),
+                    pos2(content.min.x, content.min.y + 198.0),
                     Align2::LEFT_TOP,
                     tr(
                         "帧率越高动画越顺滑，CPU 占用也越高；窗口特效包含圆角、投影和开启动画。",
@@ -3751,8 +4463,46 @@ impl Hud {
                         ),
                     ],
                 );
+                self.setting_row(
+                    painter,
+                    content,
+                    5,
+                    tr("自动锁屏", "AUTO LOCK"),
+                    &[
+                        (
+                            tr("关", "OFF"),
+                            self.settings.auto_lock_index() == 0,
+                            SettingAction::AutoLock(0),
+                        ),
+                        (
+                            "1m",
+                            self.settings.auto_lock_index() == 1,
+                            SettingAction::AutoLock(1),
+                        ),
+                        (
+                            "5m",
+                            self.settings.auto_lock_index() == 2,
+                            SettingAction::AutoLock(2),
+                        ),
+                        (
+                            "10m",
+                            self.settings.auto_lock_index() == 3,
+                            SettingAction::AutoLock(3),
+                        ),
+                        (
+                            "15m",
+                            self.settings.auto_lock_index() == 4,
+                            SettingAction::AutoLock(4),
+                        ),
+                        (
+                            "30m",
+                            self.settings.auto_lock_index() == 5,
+                            SettingAction::AutoLock(5),
+                        ),
+                    ],
+                );
                 let button = Rect::from_min_size(
-                    pos2(content.min.x, content.min.y + 210.0),
+                    pos2(content.min.x, content.min.y + 236.0),
                     vec2(150.0, 30.0),
                 );
                 let hovered = self.cursor.is_some_and(|cursor| button.contains(cursor));
@@ -3780,7 +4530,7 @@ impl Hud {
                 );
                 self.settings_hits.push((SettingAction::LockNow, button));
                 painter.text(
-                    pos2(content.min.x, content.min.y + 250.0),
+                    pos2(content.min.x, content.min.y + 278.0),
                     Align2::LEFT_TOP,
                     tr(
                         "锁定后输入系统账号和密码（PAM）即可登录，支持 root 或普通用户切换。",
@@ -4144,39 +4894,54 @@ impl Hud {
         );
     }
 
-    /// System tray popup: network, power/volume and the running windows.
-    fn draw_tray(&mut self, painter: &Painter, screen: Rect) {
+    /// System tray popup: network, audio, brightness, power and running apps.
+    fn draw_tray(
+        &mut self,
+        painter: &Painter,
+        screen: Rect,
+        audio: &AudioState,
+        power: &PowerState,
+        net: &NetState,
+    ) {
         self.tray_app_hits.clear();
+        self.tray_volume_slider = Rect::NOTHING;
+        self.tray_brightness_slider = Rect::NOTHING;
+        self.tray_mute = Rect::NOTHING;
         if !self.tray_open {
             self.tray_rect = Rect::NOTHING;
             return;
         }
-        let windows = visible_windows(
-            self.wayland
-                .as_ref()
-                .map(|wayland| wayland.window_infos())
-                .unwrap_or_default(),
-        );
+        let windows: Vec<WindowInfo> = self
+            .windows_cache
+            .iter()
+            .filter(|info| info.overlay.is_none())
+            .cloned()
+            .collect();
         let shown = windows.len().min(8);
         let list_height = if shown == 0 {
-            16.0
+            14.0
         } else {
             shown as f32 * 20.0
         };
-        let width = 280.0;
-        let height = (42.0 + 10.0 + 90.0 + list_height).min(380.0);
-        let right = self.tray_anchor.max.x.min(screen.max.x - 6.0);
-        let above = self.tray_anchor.center().y > screen.center().y;
+        let width = 300.0;
+        let height = (238.0 + list_height).min(460.0);
+        let anchor = self.tray_anchor;
+        let right = anchor.max.x.min(screen.max.x - 6.0);
+        let above = anchor.center().y > screen.center().y;
         let top = if above {
-            self.tray_anchor.min.y - 6.0 - height
+            anchor.min.y - 6.0 - height
         } else {
-            self.tray_anchor.max.y + 6.0
+            anchor.max.y + 6.0
         };
         let top = top.clamp(
             screen.min.y + 6.0,
             (screen.max.y - 6.0 - height).max(screen.min.y + 6.0),
         );
-        let rect = Rect::from_min_size(pos2(right - width, top), vec2(width, height));
+        let left = (right - width).clamp(
+            screen.min.x + 6.0,
+            (screen.max.x - 6.0 - width).max(screen.min.x + 6.0),
+        );
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, height));
         self.tray_rect = rect;
 
         painter.rect_filled(
@@ -4188,10 +4953,9 @@ impl Hud {
         let left = inner.min.x;
         let right = inner.max.x;
         let top = inner.min.y;
-        let metrics = self.metrics.clone();
         let cursor = self.cursor;
 
-        // NETWORK: interface name (once the sampler reports one) and rates.
+        // NETWORK: default-route interface, address and live rates.
         painter.text(
             pos2(left, top),
             Align2::LEFT_TOP,
@@ -4199,24 +4963,30 @@ impl Hud {
             FontId::monospace(8.0),
             THEME.muted,
         );
+        let iface_label = match (net.iface.is_empty(), net.local_ip.is_empty()) {
+            (false, false) => format!("{} · {}", net.iface, net.local_ip),
+            (false, true) => net.iface.clone(),
+            (true, false) => net.local_ip.clone(),
+            _ => String::from("OFFLINE"),
+        };
         painter.text(
             pos2(right, top),
             Align2::RIGHT_TOP,
-            "IF --",
+            clamp_text(&iface_label, 30),
             FontId::monospace(8.0),
             THEME.muted,
         );
         painter.text(
             pos2(left, top + 13.0),
             Align2::LEFT_TOP,
-            format!("↓ {}", human_rate(metrics.net_rx)),
+            format!("↓ {}", human_rate(self.metrics.net_rx)),
             FontId::monospace(10.0),
             THEME.accent,
         );
         painter.text(
             pos2(right, top + 13.0),
             Align2::RIGHT_TOP,
-            format!("↑ {}", human_rate(metrics.net_tx)),
+            format!("↑ {}", human_rate(self.metrics.net_tx)),
             FontId::monospace(10.0),
             THEME.cyan,
         );
@@ -4225,43 +4995,215 @@ impl Hud {
             Stroke::new(1.0, THEME.line),
         );
 
-        // POWER / VOLUME: the desktop has no battery or mixer feed yet.
+        // AUDIO: click the speaker/label to mute, drag the bar to set volume.
+        let audio_y = top + 38.0;
+        let mute_rect = Rect::from_min_size(pos2(left, audio_y - 2.0), vec2(78.0, 14.0));
+        self.tray_mute = mute_rect;
+        let mute_hovered = cursor.is_some_and(|cursor| mute_rect.contains(cursor));
+        draw_volume_state(
+            painter,
+            pos2(left + 7.0, audio_y + 5.0),
+            7.0,
+            audio.volume,
+            audio.muted,
+            audio.available,
+        );
         painter.text(
-            pos2(left, top + 38.0),
-            Align2::LEFT_TOP,
-            "POWER",
+            pos2(left + 18.0, audio_y + 5.0),
+            Align2::LEFT_CENTER,
+            "AUDIO",
+            FontId::monospace(8.0),
+            if mute_hovered {
+                THEME.accent
+            } else {
+                THEME.muted
+            },
+        );
+        let audio_text = if !audio.available {
+            String::from("N/A")
+        } else if audio.muted {
+            String::from("MUTED")
+        } else {
+            format!("{}%", audio.volume)
+        };
+        painter.text(
+            pos2(right, audio_y + 5.0),
+            Align2::RIGHT_CENTER,
+            audio_text,
+            FontId::monospace(9.5),
+            if !audio.available {
+                THEME.muted
+            } else if audio.muted {
+                THEME.warn
+            } else {
+                THEME.accent
+            },
+        );
+        if let Some(backend) = audio.backend {
+            painter.text(
+                pos2(right, audio_y + 5.0 - 11.0),
+                Align2::RIGHT_BOTTOM,
+                backend.to_uppercase(),
+                FontId::monospace(6.5),
+                THEME.muted,
+            );
+        }
+        let volume_slider =
+            Rect::from_min_size(pos2(left, audio_y + 17.0), vec2(right - left, 8.0));
+        self.tray_volume_slider = volume_slider.expand2(vec2(0.0, 6.0));
+        let volume_fraction = if audio.available && !audio.muted {
+            audio.volume as f32 / 100.0
+        } else {
+            0.0
+        };
+        let volume_hot = cursor.is_some_and(|cursor| self.tray_volume_slider.contains(cursor))
+            || self.tray_drag == Some(SliderKind::Volume);
+        draw_slider(
+            painter,
+            volume_slider,
+            volume_fraction,
+            audio.available,
+            volume_hot,
+        );
+        painter.line_segment(
+            [pos2(left, top + 72.0), pos2(right, top + 72.0)],
+            Stroke::new(1.0, THEME.line),
+        );
+
+        // BRIGHTNESS: backlight slider (disabled when no panel backlight exists).
+        let bright_y = top + 80.0;
+        draw_sun_glyph(painter, pos2(left + 7.0, bright_y + 5.0), 5.0);
+        painter.text(
+            pos2(left + 18.0, bright_y + 5.0),
+            Align2::LEFT_CENTER,
+            if power.software {
+                "BRIGHTNESS · SW"
+            } else {
+                "BRIGHTNESS"
+            },
             FontId::monospace(8.0),
             THEME.muted,
         );
+        let brightness = power.brightness;
         painter.text(
-            pos2(right, top + 38.0),
+            pos2(right, bright_y + 5.0),
+            Align2::RIGHT_CENTER,
+            brightness
+                .map(|value| format!("{value}%"))
+                .unwrap_or_else(|| String::from("N/A")),
+            FontId::monospace(9.5),
+            if brightness.is_some() {
+                THEME.accent
+            } else {
+                THEME.muted
+            },
+        );
+        let bright_slider =
+            Rect::from_min_size(pos2(left, bright_y + 17.0), vec2(right - left, 8.0));
+        self.tray_brightness_slider = bright_slider.expand2(vec2(0.0, 6.0));
+        let bright_hot = cursor.is_some_and(|cursor| self.tray_brightness_slider.contains(cursor))
+            || self.tray_drag == Some(SliderKind::Brightness);
+        draw_slider(
+            painter,
+            bright_slider,
+            brightness.unwrap_or(0) as f32 / 100.0,
+            brightness.is_some(),
+            bright_hot,
+        );
+        painter.line_segment(
+            [pos2(left, top + 114.0), pos2(right, top + 114.0)],
+            Stroke::new(1.0, THEME.line),
+        );
+
+        // POWER: battery charge, charging state and estimated time left.
+        let power_y = top + 122.0;
+        let power_label = match power.battery.as_ref() {
+            Some(battery) if !battery.name.is_empty() => {
+                format!("POWER // {}", battery.name.to_uppercase())
+            }
+            _ => String::from("POWER"),
+        };
+        painter.text(
+            pos2(left, power_y),
+            Align2::LEFT_TOP,
+            power_label,
+            FontId::monospace(8.0),
+            THEME.muted,
+        );
+        let (power_headline, power_detail) = match power.battery.as_ref() {
+            Some(battery) => {
+                let state = match battery.status.as_str() {
+                    "Charging" => String::from("CHARGING"),
+                    "Discharging" => String::from("DISCHARGING"),
+                    "Full" => String::from("FULL"),
+                    "" => String::from("BATTERY"),
+                    other => other.to_uppercase(),
+                };
+                let time = battery
+                    .minutes_left()
+                    .map(|minutes| format!(" · {}h{:02}m", minutes / 60, minutes % 60))
+                    .unwrap_or_default();
+                (
+                    format!("{} · {}", battery.percent, state),
+                    format!("{}%{time}", battery.percent),
+                )
+            }
+            None => (
+                String::from(if power.on_ac { "AC" } else { "NO POWER" }),
+                String::from(if power.on_ac {
+                    "AC POWER"
+                } else {
+                    "NO BATTERY"
+                }),
+            ),
+        };
+        painter.text(
+            pos2(right, power_y),
             Align2::RIGHT_TOP,
-            "VOL 100%",
+            clamp_text(&power_headline, 26),
+            FontId::monospace(8.5),
+            power
+                .battery
+                .as_ref()
+                .map(|battery| {
+                    if battery.percent <= 15 && battery.discharging() {
+                        THEME.danger
+                    } else if battery.charging() {
+                        THEME.accent
+                    } else {
+                        THEME.text
+                    }
+                })
+                .unwrap_or(THEME.muted),
+        );
+        draw_battery_state(
+            painter,
+            pos2(left + 7.0, power_y + 16.0),
+            8.0,
+            power.battery.as_ref(),
+            power.on_ac,
+        );
+        painter.text(
+            pos2(left + 20.0, power_y + 16.0),
+            Align2::LEFT_CENTER,
+            clamp_text(&power_detail, 28),
             FontId::monospace(9.0),
             THEME.text,
         );
-        draw_battery(painter, pos2(left + 7.0, top + 54.0), 8.0);
-        painter.text(
-            pos2(left + 20.0, top + 54.0),
-            Align2::LEFT_CENTER,
-            "AC",
-            FontId::monospace(9.5),
-            THEME.accent,
-        );
         painter.line_segment(
-            [pos2(left, top + 68.0), pos2(right, top + 68.0)],
+            [pos2(left, top + 158.0), pos2(right, top + 158.0)],
             Stroke::new(1.0, THEME.line),
         );
 
         painter.text(
-            pos2(left, top + 76.0),
+            pos2(left, top + 166.0),
             Align2::LEFT_TOP,
             format!("RUNNING // {shown}"),
             FontId::monospace(8.0),
             THEME.muted,
         );
 
-        let list_top = top + 90.0;
+        let list_top = top + 182.0;
         if shown == 0 {
             painter.text(
                 pos2(left, list_top),
@@ -4293,40 +5235,23 @@ impl Hud {
                 vec2(14.0, 14.0),
             );
             let mapped = self.window_apps.get(&info.id).copied();
-            let icon_app = mapped.filter(|index| {
-                self.app_icons
-                    .get(*index)
-                    .is_some_and(|icon| icon.is_some())
-            });
-            match icon_app {
-                Some(index) => {
-                    draw_app_icon(painter, icon, index, &self.apps, &self.app_icons);
-                }
-                None => {
-                    painter.rect_stroke(
-                        icon,
-                        2.0,
-                        Stroke::new(1.0, THEME.accent_dim),
-                        StrokeKind::Inside,
-                    );
-                    painter.rect_filled(icon.shrink(4.0), 1.0, THEME.accent_dim);
-                }
+            match mapped {
+                Some(index) => draw_app_icon(painter, icon, index, &self.apps, &self.app_icons),
+                None => draw_generic_window_icon(painter, icon, THEME.accent),
             }
             let label = match mapped.and_then(|index| self.apps.get(index)) {
-                Some(app) => clamp_text(&app.name, 18),
+                Some(app) => clamp_text(&app.name, 20),
                 None => {
                     let title = if info.title.is_empty() {
                         "WINDOW"
                     } else {
                         &info.title
                     };
-                    clamp_text(title, 18)
+                    clamp_text(title, 20)
                 }
             };
-            let minimized = self
-                .win_states
-                .get(&info.id)
-                .is_some_and(|state| state.minimized);
+            let state = self.win_states.get(&info.id);
+            let minimized = state.is_some_and(|state| state.minimized);
             painter.text(
                 pos2(icon.max.x + 5.0, row.center().y),
                 Align2::LEFT_CENTER,
@@ -4334,11 +5259,19 @@ impl Hud {
                 FontId::monospace(9.0),
                 if minimized { THEME.muted } else { THEME.text },
             );
-            if minimized {
+            let workspace = state.map(|state| state.workspace).unwrap_or(0);
+            let tag = if workspace != self.active_workspace {
+                format!("WS{}", workspace + 1)
+            } else if minimized {
+                String::from("MIN")
+            } else {
+                String::new()
+            };
+            if !tag.is_empty() {
                 painter.text(
                     pos2(row.max.x - 4.0, row.center().y),
                     Align2::RIGHT_CENTER,
-                    "MIN",
+                    tag,
                     FontId::monospace(7.5),
                     THEME.muted,
                 );
@@ -4499,8 +5432,23 @@ impl Hud {
         if self.notifications.len() > 40 {
             self.notifications.remove(0);
         }
-        if !self.notif_open {
+        if !self.notif_open && !self.settings.dnd {
             self.notif_unread = self.notif_unread.saturating_add(1);
+        }
+        if !self.settings.dnd && !self.lock.active {
+            self.toast_seq = self.toast_seq.wrapping_add(1).max(1);
+            let now = self.last_time;
+            self.toasts.push_back(Toast {
+                id: self.toast_seq,
+                title: title.to_string(),
+                body: body.to_string(),
+                tone,
+                started: now,
+                until: now + 4.5,
+            });
+            while self.toasts.len() > 4 {
+                self.toasts.pop_front();
+            }
         }
     }
 
@@ -4566,7 +5514,7 @@ impl Hud {
             return;
         }
         painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 170));
-        let metrics = self.metrics.clone();
+        let metrics = Arc::clone(&self.metrics);
         let width = (screen.width() * 0.68).clamp(560.0, 920.0);
         let height = (screen.height() * 0.68).clamp(340.0, 620.0);
         let rect = Rect::from_center_size(screen.center(), vec2(width, height));
@@ -5101,6 +6049,7 @@ impl Hud {
     fn draw_notif_panel(&mut self, painter: &Painter, screen: Rect) {
         self.notif_close = Rect::NOTHING;
         self.notif_clear = Rect::NOTHING;
+        self.notif_dnd = Rect::NOTHING;
         if !self.notif_open {
             self.notif_rect = Rect::NOTHING;
             return;
@@ -5205,8 +6154,25 @@ impl Hud {
         }
 
         let footer_y = inner.max.y - 22.0;
-        let clear = Rect::from_min_size(pos2(left, footer_y), vec2(80.0, 20.0));
-        let close = Rect::from_min_size(pos2(right - 60.0, footer_y), vec2(60.0, 20.0));
+        let clear = Rect::from_min_size(pos2(left, footer_y), vec2(72.0, 20.0));
+        let dnd = Rect::from_min_size(pos2(left + 78.0, footer_y), vec2(112.0, 20.0));
+        let close = Rect::from_min_size(pos2(right - 56.0, footer_y), vec2(56.0, 20.0));
+        let dnd_hovered = cursor.is_some_and(|cursor| dnd.contains(cursor));
+        popup_button(
+            painter,
+            dnd,
+            if self.settings.dnd {
+                tr("免打扰 开", "DND ON")
+            } else {
+                tr("免打扰 关", "DND OFF")
+            },
+            dnd_hovered,
+            if self.settings.dnd {
+                THEME.accent
+            } else {
+                THEME.muted
+            },
+        );
         popup_button(
             painter,
             clear,
@@ -5222,7 +6188,503 @@ impl Hud {
             THEME.muted,
         );
         self.notif_clear = clear;
+        self.notif_dnd = dnd;
         self.notif_close = close;
+    }
+
+    /// Clock calendar popup rooted at the status-bar clock.
+    fn draw_calendar(&mut self, painter: &Painter, screen: Rect) {
+        self.calendar_prev = Rect::NOTHING;
+        self.calendar_next = Rect::NOTHING;
+        if !self.calendar_open {
+            self.calendar_rect = Rect::NOTHING;
+            return;
+        }
+        let (today_year, today_month, today_day, _) = today_parts();
+        let (year, month) = self.calendar_month;
+        let width = 250.0;
+        let height = 236.0;
+        let rect = popup_rect(self.calendar_anchor, screen, width, height);
+        self.calendar_rect = rect;
+        painter.rect_filled(
+            rect.translate(vec2(4.0, 5.0)),
+            6.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+        );
+        let inner = panel(painter, rect, "CLOCK // CALENDAR");
+        let cursor = self.cursor;
+        let prev =
+            Rect::from_center_size(pos2(rect.max.x - 62.0, rect.min.y + 17.0), vec2(18.0, 18.0));
+        let next =
+            Rect::from_center_size(pos2(rect.max.x - 40.0, rect.min.y + 17.0), vec2(18.0, 18.0));
+        self.calendar_prev = prev;
+        self.calendar_next = next;
+        for (button, label) in [(prev, "<"), (next, ">")] {
+            let hovered = cursor.is_some_and(|cursor| button.contains(cursor));
+            if hovered {
+                painter.rect_filled(button, 3.0, THEME.panel_alt);
+            }
+            painter.text(
+                button.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(11.0),
+                if hovered { THEME.accent } else { THEME.muted },
+            );
+        }
+        const MONTHS_ZH: [&str; 12] = [
+            "一月",
+            "二月",
+            "三月",
+            "四月",
+            "五月",
+            "六月",
+            "七月",
+            "八月",
+            "九月",
+            "十月",
+            "十一月",
+            "十二月",
+        ];
+        const MONTHS_EN: [&str; 12] = [
+            "JANUARY",
+            "FEBRUARY",
+            "MARCH",
+            "APRIL",
+            "MAY",
+            "JUNE",
+            "JULY",
+            "AUGUST",
+            "SEPTEMBER",
+            "OCTOBER",
+            "NOVEMBER",
+            "DECEMBER",
+        ];
+        let month_name = if i18n::zh() {
+            format!("{}年 · {}", year, MONTHS_ZH[(month - 1) as usize])
+        } else {
+            format!("{} {}", MONTHS_EN[(month - 1) as usize], year)
+        };
+        painter.text(
+            pos2(inner.min.x, inner.min.y),
+            Align2::LEFT_TOP,
+            month_name,
+            FontId::monospace(11.0),
+            THEME.accent,
+        );
+        let weekdays = if i18n::zh() {
+            ["一", "二", "三", "四", "五", "六", "日"]
+        } else {
+            ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+        };
+        let cell_w = inner.width() / 7.0;
+        let grid_top = inner.min.y + 26.0;
+        let cell_h = 20.0;
+        for (index, day) in weekdays.iter().enumerate() {
+            let center = pos2(inner.min.x + cell_w * (index as f32 + 0.5), grid_top + 6.0);
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                *day,
+                FontId::monospace(7.5),
+                if index >= 5 { THEME.cyan } else { THEME.muted },
+            );
+        }
+        painter.line_segment(
+            [
+                pos2(inner.min.x, grid_top + 14.0),
+                pos2(inner.max.x, grid_top + 14.0),
+            ],
+            Stroke::new(1.0, THEME.line),
+        );
+        let first_weekday = weekday_of(year, month, 1);
+        let offset = ((first_weekday + 6) % 7) as usize; // Monday-first grid
+        let days = days_in_month(year, month);
+        let is_this_month = year == today_year && month == today_month;
+        let grid_y = grid_top + 18.0;
+        for day in 1..=days {
+            let slot = offset + (day - 1) as usize;
+            let col = (slot % 7) as f32;
+            let row = (slot / 7) as f32;
+            let center = pos2(
+                inner.min.x + cell_w * (col + 0.5),
+                grid_y + cell_h * (row + 0.5),
+            );
+            let is_today = is_this_month && day == today_day;
+            if is_today {
+                painter.circle_filled(center, 8.5, THEME.accent_dim);
+                painter.circle_stroke(center, 8.5, Stroke::new(1.0, THEME.accent));
+            }
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                day.to_string(),
+                FontId::monospace(9.0),
+                if is_today {
+                    THEME.accent
+                } else if slot % 7 >= 5 {
+                    THEME.cyan
+                } else {
+                    THEME.text
+                },
+            );
+        }
+        painter.text(
+            pos2(inner.min.x, inner.max.y),
+            Align2::LEFT_BOTTOM,
+            tr(
+                "点击 < > 切换月份 · ESC 关闭",
+                "< > SWITCH MONTH · ESC CLOSE",
+            ),
+            FontId::monospace(7.5),
+            THEME.muted,
+        );
+    }
+
+    /// Alt+Tab window switcher overlay.
+    fn draw_switcher(&mut self, painter: &Painter, screen: Rect) {
+        self.switcher_hits.clear();
+        let Some(state) = self.switcher.clone() else {
+            return;
+        };
+        let live = visible_windows(
+            self.wayland
+                .as_ref()
+                .map(|wayland| wayland.window_infos())
+                .unwrap_or_default(),
+        );
+        let mut rows: Vec<(usize, u64, WindowInfo)> = Vec::new();
+        for (index, id) in state.items.iter().enumerate() {
+            if let Some(info) = live
+                .iter()
+                .find(|info| info.id == *id && info.overlay.is_none())
+            {
+                rows.push((index, *id, info.clone()));
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        let row_h = 34.0;
+        let max_rows = 8usize;
+        let selected_pos = rows
+            .iter()
+            .position(|(index, _, _)| *index == state.index)
+            .unwrap_or(0)
+            .min(rows.len() - 1);
+        let start = selected_pos.saturating_sub(max_rows - 1);
+        let shown = rows.len().min(max_rows);
+        let width = 430.0;
+        let height = 46.0 + shown as f32 * row_h + 10.0;
+        let rect = Rect::from_center_size(screen.center(), vec2(width, height));
+        painter.rect_filled(
+            rect.translate(vec2(5.0, 6.0)),
+            8.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+        );
+        let inner = panel(painter, rect, "SWITCH // ALT+TAB");
+        let left = inner.min.x;
+        let right = inner.max.x;
+        let cursor = self.cursor;
+        for (slot, (item_index, id, info)) in rows.iter().skip(start).take(shown).enumerate() {
+            let row = Rect::from_min_size(
+                pos2(left, inner.min.y + slot as f32 * row_h),
+                vec2(right - left, row_h - 3.0),
+            );
+            let active = *item_index == state.index;
+            let hovered = cursor.is_some_and(|cursor| row.contains(cursor));
+            if active {
+                painter.rect_filled(row, 4.0, THEME.panel_alt);
+                painter.rect_stroke(row, 4.0, Stroke::new(1.0, THEME.accent), StrokeKind::Inside);
+                painter.rect_filled(
+                    Rect::from_min_size(row.min + vec2(2.0, 4.0), vec2(2.0, row.height() - 8.0)),
+                    0.0,
+                    THEME.accent,
+                );
+            } else if hovered {
+                painter.rect_filled(row, 4.0, THEME.panel);
+            }
+            let icon = Rect::from_center_size(
+                pos2(
+                    row.min.x + 20.0 + if active { 3.0 } else { 0.0 },
+                    row.center().y,
+                ),
+                vec2(18.0, 18.0),
+            );
+            let mapped = self.window_apps.get(id).copied();
+            match mapped {
+                Some(index) => draw_app_icon(painter, icon, index, &self.apps, &self.app_icons),
+                None => draw_generic_window_icon(painter, icon, THEME.accent),
+            }
+            let label = match mapped.and_then(|index| self.apps.get(index)) {
+                Some(app) => clamp_text(&app.name, 26),
+                None => {
+                    let title = if info.title.is_empty() {
+                        "WINDOW"
+                    } else {
+                        &info.title
+                    };
+                    clamp_text(title, 26)
+                }
+            };
+            painter.text(
+                pos2(icon.max.x + 8.0, row.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::monospace(9.5),
+                if active { THEME.accent } else { THEME.text },
+            );
+            let win_state = self.win_states.get(id);
+            let workspace = win_state.map(|state| state.workspace).unwrap_or(0);
+            let minimized = win_state.is_some_and(|state| state.minimized);
+            let mut tags = format!("WS{}", workspace + 1);
+            if minimized {
+                tags.push_str(" · MIN");
+            }
+            painter.text(
+                pos2(row.max.x - 8.0, row.center().y),
+                Align2::RIGHT_CENTER,
+                tags,
+                FontId::monospace(7.5),
+                THEME.muted,
+            );
+            self.switcher_hits.push((*item_index, row));
+        }
+        painter.text(
+            pos2(inner.min.x, inner.max.y),
+            Align2::LEFT_BOTTOM,
+            tr(
+                "TAB 切换 · 松开 ALT 确认 · ESC 取消",
+                "TAB CYCLE · RELEASE ALT · ESC CANCEL",
+            ),
+            FontId::monospace(7.5),
+            THEME.muted,
+        );
+    }
+
+    /// Dimmed interactive region selector opened by Shift+PrintScreen.
+    fn draw_region_select(&mut self, painter: &Painter, screen: Rect) {
+        let Some(region) = self.region_select.as_ref() else {
+            return;
+        };
+        painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 130));
+        painter.text(
+            pos2(screen.center().x, screen.min.y + 28.0),
+            Align2::CENTER_CENTER,
+            if region.start.is_some() {
+                tr(
+                    "松开鼠标保存选区 · ESC 取消",
+                    "RELEASE TO CAPTURE REGION · ESC CANCELS",
+                )
+            } else {
+                tr(
+                    "点击并拖动选择截图区域 · ESC 取消",
+                    "CLICK AND DRAG TO SELECT REGION · ESC CANCELS",
+                )
+            },
+            FontId::monospace(10.5),
+            THEME.accent,
+        );
+        if let Some(start) = region.start {
+            let end = region.current;
+            let rect = Rect::from_min_max(
+                pos2(start.x.min(end.x), start.y.min(end.y)),
+                pos2(start.x.max(end.x), start.y.max(end.y)),
+            );
+            if rect.width() > 1.0 && rect.height() > 1.0 {
+                painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(47, 163, 107, 26));
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(1.5, THEME.accent),
+                    StrokeKind::Inside,
+                );
+                for corner in [
+                    rect.left_top(),
+                    rect.right_top(),
+                    rect.left_bottom(),
+                    rect.right_bottom(),
+                ] {
+                    painter.rect_filled(
+                        Rect::from_center_size(corner, vec2(6.0, 6.0)),
+                        1.0,
+                        THEME.accent,
+                    );
+                }
+                painter.text(
+                    pos2(rect.min.x, (rect.min.y - 6.0).max(screen.min.y + 44.0)),
+                    Align2::LEFT_BOTTOM,
+                    pick(
+                        format!("{:.0} × {:.0}", rect.width(), rect.height()),
+                        format!("{:.0} × {:.0}", rect.width(), rect.height()),
+                    ),
+                    FontId::monospace(9.0),
+                    THEME.accent,
+                );
+            }
+        }
+    }
+
+    /// On-screen display for volume and brightness keys/drags.
+    fn draw_osd(&mut self, painter: &Painter, screen: Rect, time: f32) {
+        let Some(osd) = self.osd else {
+            return;
+        };
+        let remaining = (osd.until - time).clamp(0.0, 1.0);
+        let alpha = (remaining.min(1.0) * 255.0).round() as u8;
+        let width = 236.0;
+        let height = 46.0;
+        let rect = Rect::from_center_size(
+            pos2(screen.center().x, screen.max.y - 96.0),
+            vec2(width, height),
+        );
+        let accent = THEME.accent;
+        painter.rect_filled(
+            rect,
+            8.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, (225u16 * alpha as u16 / 255) as u8),
+        );
+        painter.rect_stroke(
+            rect,
+            8.0,
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), alpha),
+            ),
+            StrokeKind::Inside,
+        );
+        let icon_pos = pos2(rect.min.x + 22.0, rect.center().y + 4.0);
+        let title = match osd.kind {
+            OsdKind::Volume => tr("音量", "VOLUME"),
+            OsdKind::Mute => tr("静音", "MUTE"),
+            OsdKind::Brightness => tr("亮度", "BRIGHTNESS"),
+        };
+        match osd.kind {
+            OsdKind::Volume | OsdKind::Mute => draw_volume_state(
+                painter,
+                icon_pos,
+                8.0,
+                osd.value,
+                osd.kind == OsdKind::Mute || !osd.available,
+                osd.available,
+            ),
+            OsdKind::Brightness => draw_sun_glyph(painter, icon_pos, 6.0),
+        }
+        painter.text(
+            pos2(rect.min.x + 44.0, rect.min.y + 6.0),
+            Align2::LEFT_TOP,
+            title,
+            FontId::monospace(8.0),
+            THEME.muted,
+        );
+        let text = if !osd.available {
+            String::from("N/A")
+        } else if osd.kind == OsdKind::Mute {
+            String::from("MUTED")
+        } else {
+            format!("{}%", osd.value)
+        };
+        painter.text(
+            pos2(rect.max.x - 12.0, rect.min.y + 6.0),
+            Align2::RIGHT_TOP,
+            text,
+            FontId::monospace(9.5),
+            if osd.available {
+                THEME.accent
+            } else {
+                THEME.muted
+            },
+        );
+        let bar = Rect::from_min_size(
+            pos2(rect.min.x + 44.0, rect.min.y + 24.0),
+            vec2(rect.width() - 56.0, 8.0),
+        );
+        draw_slider(
+            painter,
+            bar,
+            if osd.available {
+                osd.value as f32 / 100.0
+            } else {
+                0.0
+            },
+            osd.available,
+            false,
+        );
+    }
+
+    /// Transient top-right notification cards.
+    fn draw_toasts(&mut self, painter: &Painter, width: f32, time: f32) {
+        self.toast_hits.clear();
+        if self.toasts.is_empty() {
+            return;
+        }
+        let card_width = 298.0;
+        let card_height = 52.0;
+        let gap = 8.0;
+        let mut y = 66.0;
+        for toast in self.toasts.iter().rev() {
+            let age = (time - toast.started).max(0.0);
+            let remaining = (toast.until - time).max(0.0);
+            let appear = (age / 0.18).clamp(0.0, 1.0);
+            let fade = (remaining / 0.35).clamp(0.0, 1.0);
+            let alpha = (appear.min(fade) * 255.0) as u8;
+            let slide = (1.0 - appear) * 20.0;
+            let rect = Rect::from_min_size(
+                pos2(width - 14.0 - card_width + slide, y),
+                vec2(card_width, card_height),
+            );
+            painter.rect_filled(
+                rect,
+                6.0,
+                Color32::from_rgba_unmultiplied(3, 9, 7, (238u16 * alpha as u16 / 255) as u8),
+            );
+            let tone = toast.tone;
+            let tone_alpha = Color32::from_rgba_unmultiplied(tone.r(), tone.g(), tone.b(), alpha);
+            painter.rect_stroke(rect, 6.0, Stroke::new(1.0, tone_alpha), StrokeKind::Inside);
+            painter.rect_filled(
+                Rect::from_min_size(rect.min + vec2(2.0, 5.0), vec2(2.5, rect.height() - 10.0)),
+                0.0,
+                tone_alpha,
+            );
+            painter.text(
+                pos2(rect.min.x + 12.0, rect.min.y + 7.0),
+                Align2::LEFT_TOP,
+                clamp_text(&toast.title, 34),
+                FontId::monospace(9.0),
+                tone_alpha,
+            );
+            let body_color = Color32::from_rgba_unmultiplied(
+                THEME.text.r(),
+                THEME.text.g(),
+                THEME.text.b(),
+                alpha,
+            );
+            painter.text(
+                pos2(rect.min.x + 12.0, rect.min.y + 24.0),
+                Align2::LEFT_TOP,
+                clamp_text(&toast.body, 42),
+                FontId::monospace(8.5),
+                body_color,
+            );
+            if age < 4.5 {
+                let progress = (remaining / 4.5).clamp(0.0, 1.0);
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        pos2(rect.min.x + 12.0, rect.max.y - 4.0),
+                        vec2((rect.width() - 24.0) * progress, 1.5),
+                    ),
+                    0.0,
+                    tone_alpha,
+                );
+            }
+            if alpha > 24 {
+                self.toast_hits.push((toast.id, rect));
+            }
+            y += card_height + gap;
+            if y > 420.0 {
+                break;
+            }
+        }
     }
 
     /// Stepper row for the terminal wallpaper transparency (5–100%, 5% steps).
@@ -5510,7 +6972,7 @@ impl Hud {
         );
 
         let width = 460.0f32.min(w - 80.0);
-        let height = 306.0f32.min(h - 150.0);
+        let height = 356.0f32.min(h - 120.0);
         let rect = Rect::from_center_size(pos2(w * 0.5, h * 0.53), vec2(width, height));
         painter.rect_filled(rect, 10.0, Color32::BLACK);
         painter.rect_stroke(
@@ -5692,7 +7154,62 @@ impl Hud {
         }
         self.lock_field = field;
 
-        let status_y = field.max.y + 20.0;
+        // Quick-select chips for regular local accounts.
+        self.lock_user_chips.clear();
+        let chip_y = rect.min.y + 178.0;
+        let mut chip_x = rect.min.x + 26.0;
+        painter.text(
+            pos2(chip_x, chip_y + 10.0),
+            Align2::LEFT_CENTER,
+            "USERS",
+            FontId::monospace(7.5),
+            THEME.muted,
+        );
+        chip_x += 40.0;
+        for user in &self.lock.users {
+            let chip_width = (user.chars().count() as f32 * 6.5 + 18.0).max(44.0);
+            if chip_x + chip_width > rect.max.x - 20.0 {
+                break;
+            }
+            let chip = Rect::from_min_size(pos2(chip_x, chip_y), vec2(chip_width, 21.0));
+            let selected = self.lock.username == *user;
+            let hovered = self.cursor.is_some_and(|cursor| chip.contains(cursor));
+            painter.rect_filled(
+                chip,
+                4.0,
+                if selected {
+                    THEME.accent_dim
+                } else if hovered {
+                    THEME.panel_alt
+                } else {
+                    Color32::from_rgb(4, 14, 10)
+                },
+            );
+            painter.rect_stroke(
+                chip,
+                4.0,
+                Stroke::new(
+                    1.0,
+                    if selected || hovered {
+                        THEME.accent
+                    } else {
+                        THEME.line
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                chip.center(),
+                Align2::CENTER_CENTER,
+                user,
+                FontId::monospace(8.5),
+                if selected { THEME.accent } else { THEME.text },
+            );
+            self.lock_user_chips.push((user.clone(), chip));
+            chip_x += chip_width + 5.0;
+        }
+
+        let status_y = rect.min.y + 232.0;
         if let Some(error) = &self.lock.error {
             painter.text(
                 pos2(rect.center().x, status_y),
@@ -5774,6 +7291,7 @@ impl Hud {
                 .map(|wayland| wayland.window_infos())
                 .unwrap_or_default(),
         );
+        self.windows_cache = infos.clone();
         let tiles: Vec<_> = infos
             .iter()
             .filter(|info| info.overlay.is_none())
@@ -5791,13 +7309,15 @@ impl Hud {
         let area = center;
         let memory = self.win_memory.clone();
         for info in &tiles {
-            // The first window after a launch claims the pending application,
-            // so the status bar can show its icon instead of the raw title.
+            // The next window after a launch claims the pending application, so
+            // the status bar shows its icon instead of a raw window title; when
+            // nothing is pending, match the title against known applications.
             if !self.win_states.contains_key(&info.id) {
-                let pending = self.pending_app.take();
-                if let Some(app) = pending
-                    && self.app_icons.get(app).is_some_and(|icon| icon.is_some())
-                {
+                let matched = self
+                    .pending_apps
+                    .pop_front()
+                    .or_else(|| match_window_app(info, &self.apps));
+                if let Some(app) = matched {
                     self.window_apps.insert(info.id, app);
                 }
             }
@@ -5828,6 +7348,7 @@ impl Hud {
                     minimized: false,
                     aspect: 0.0,
                     open: 0.0,
+                    workspace: self.active_workspace,
                 }
             });
         }
@@ -5843,9 +7364,33 @@ impl Hud {
             }
         }
 
+        // Only windows on the active virtual desktop are laid out and drawn.
+        let active_tiles: Vec<_> = tiles
+            .iter()
+            .filter(|info| {
+                self.win_states
+                    .get(&info.id)
+                    .is_some_and(|state| state.workspace == self.active_workspace)
+            })
+            .cloned()
+            .collect();
+        if active_tiles.is_empty() {
+            self.wl_rects.clear();
+            self.win_frames.clear();
+            self.minimized_strip.clear();
+            self.drag = None;
+            if !self.wl_layout.is_empty() {
+                self.wl_layout.clear();
+                if let Some(wayland) = self.wayland.as_ref() {
+                    wayland.set_layout(Vec::new());
+                }
+            }
+            return;
+        }
+
         let mut minimized = Vec::new();
         let mut visible = Vec::new();
-        for info in &tiles {
+        for info in &active_tiles {
             let minimized_flag = self
                 .win_states
                 .get(&info.id)
@@ -6138,6 +7683,35 @@ impl Hud {
             });
         }
 
+        // Snap preview while a window is dragged against a screen edge.
+        if let Some(drag) = self.drag.as_ref()
+            && drag.mode == DragMode::Move
+            && let Some(cursor) = self.cursor
+            && let Some(zone) = snap_zone(cursor, screen_bounds(self.screen_size))
+        {
+            let target = snap_rect(area, zone);
+            let accent = THEME.accent;
+            painter.rect_filled(
+                target,
+                8.0,
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 30),
+            );
+            painter.rect_stroke(
+                target.shrink(2.0),
+                7.0,
+                Stroke::new(1.5, THEME.accent),
+                StrokeKind::Inside,
+            );
+            let (zh, en) = zone.label();
+            painter.text(
+                target.center(),
+                Align2::CENTER_CENTER,
+                tr(zh, en),
+                FontId::monospace(13.0),
+                THEME.accent,
+            );
+        }
+
         // Popups are composited over their parent surface.
         let mut drawn = rects.clone();
         let mut overlay_layout = Vec::new();
@@ -6258,6 +7832,7 @@ impl Hud {
         self.win_states.retain(|id, _| live_ids.contains(id));
         self.window_apps.retain(|id, _| live_ids.contains(id));
         self.synced_windows.retain(|id| live_ids.contains(id));
+        self.recent_windows.retain(|id| live_ids.contains(id));
         if self
             .wl_focus
             .is_some_and(|focus| !live_ids.contains(&focus))
@@ -6349,6 +7924,11 @@ impl Hud {
         std::mem::take(&mut self.screenshot_requested)
     }
 
+    /// Physical `(x, y, width, height)` crop requested by Shift+PrintScreen.
+    pub fn take_screenshot_region(&mut self) -> Option<(u32, u32, u32, u32)> {
+        self.screenshot_region_request.take()
+    }
+
     /// Reflects the recorder state in the top-bar REC badge.
     pub fn set_recording(&mut self, active: bool) {
         if active && !self.recording {
@@ -6381,8 +7961,18 @@ impl Hud {
         self.start_open
             || self.context_open
             || self.settings_open
+            || self.tray_open
+            || self.wifi_open
+            || self.notif_open
+            || self.power_open
+            || self.calendar_open
+            || self.switcher.is_some()
+            || self.region_select.is_some()
+            || self.osd.is_some()
+            || !self.toasts.is_empty()
             || self.drag.is_some()
             || self.icon_drag.is_some()
+            || self.tray_drag.is_some()
             || !self.pressed.is_empty()
             || self
                 .wayland
@@ -6403,7 +7993,17 @@ impl Hud {
         self.wifi_target = None;
         self.wifi_password.clear();
         self.notif_open = false;
+        self.calendar_open = false;
+        self.switcher = None;
+        self.region_select = None;
+        self.tray_drag = None;
+        self.osd = None;
+        self.toasts.clear();
         self.drag = None;
+        self.alt_down = false;
+        self.mod_shift = false;
+        self.mod_ctrl = false;
+        self.mod_alt = false;
         self.pressed.clear();
         self.lock.active = true;
         self.lock.login = false;
@@ -6426,6 +8026,8 @@ impl Hud {
         self.lock.password.clear();
         self.lock.error = None;
         self.lock.attempts = 0;
+        self.last_activity = self.last_time;
+        self.audio.refresh();
         self.flush_input();
     }
 
@@ -6540,12 +8142,529 @@ impl Hud {
         self.app_groups = discover_groups(&mut apps, i18n::lang() == i18n::Lang::Zh);
         self.app_icons = vec![None; apps.len()];
         self.app_icons_ready = false;
+        self.app_icon_rx = None;
         self.apps = apps;
         self.dock = dock_from_settings(&self.settings.dock, &self.apps)
             .unwrap_or_else(|| default_dock(&self.apps));
         self.launcher_offset = 0;
         self.terminal = Terminal::spawn(80, 24);
         self.lock.username = user.name.clone();
+        self.lock.users = auth::human_users();
+        self.active_workspace = (self.settings.workspace as usize).min(WORKSPACES - 1);
+        self.recent_windows.clear();
+        self.switcher = None;
+        self.region_select = None;
+        self.calendar_open = false;
+        self.toasts.clear();
+        self.osd = None;
+        self.last_activity = self.last_time;
+    }
+
+    /// Drains D-Bus notifications from applications into the message centre.
+    fn pump_notify_events(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(event) = self.notify_rx.try_recv() {
+            events.push(event);
+        }
+        for event in events {
+            let title = match (event.app_name.trim(), event.summary.trim()) {
+                ("", "") => String::from("NOTIFY"),
+                ("", summary) => summary.to_string(),
+                (app, "") => app.to_string(),
+                (app, summary) => format!("{app} // {summary}"),
+            };
+            let body = if event.body.trim().is_empty() {
+                event.summary
+            } else {
+                event.body
+            };
+            let tone = match event.urgency {
+                2 => THEME.danger,
+                0 => THEME.muted,
+                _ => THEME.accent,
+            };
+            self.notify(&title, &body, tone);
+        }
+    }
+
+    /// Warns once when the battery drops below 15% while discharging.
+    fn check_battery(&mut self, state: &PowerState) {
+        let Some(battery) = state.battery.as_ref() else {
+            self.low_battery_warned = false;
+            return;
+        };
+        if battery.discharging() && battery.percent <= 15 {
+            if !self.low_battery_warned {
+                self.low_battery_warned = true;
+                let body = pick(
+                    format!("电量仅剩 {}%，请连接电源", battery.percent),
+                    format!("Battery at {}% — connect a charger", battery.percent),
+                );
+                self.notify("POWER", &body, THEME.danger);
+            }
+        } else if battery.charging() || battery.percent > 20 {
+            self.low_battery_warned = false;
+        }
+    }
+
+    fn show_osd(&mut self, kind: OsdKind, value: u8, available: bool) {
+        self.osd = Some(Osd {
+            kind,
+            value,
+            available,
+            until: self.last_time + 1.7,
+        });
+    }
+
+    /// Handles the laptop multimedia keys without forwarding them to clients.
+    fn handle_media_key(&mut self, code: u16) {
+        match code {
+            113 => {
+                self.audio.toggle_mute();
+                let state = self.audio.snapshot();
+                self.show_osd(OsdKind::Mute, state.volume, state.available);
+            }
+            114 | 115 => {
+                let state = self.audio.snapshot();
+                if !state.available {
+                    self.show_osd(OsdKind::Volume, 0, false);
+                } else {
+                    let delta = if code == 115 { 5 } else { -5 };
+                    let value = self.audio.step(delta);
+                    let muted = self.audio.snapshot().muted;
+                    self.show_osd(OsdKind::Volume, value, !muted || value > 0);
+                }
+            }
+            224 | 225 => {
+                if !self.power.has_backlight() {
+                    self.show_osd(OsdKind::Brightness, 0, false);
+                } else {
+                    let delta = if code == 225 { 5 } else { -5 };
+                    match self.power.step_brightness(delta) {
+                        Some(value) => self.show_osd(OsdKind::Brightness, value, true),
+                        None => self.show_osd(OsdKind::Brightness, 0, false),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens the Alt+F2 command prompt (start menu in `>` command mode).
+    fn open_run_dialog(&mut self) {
+        self.start_open = true;
+        self.start_query = String::from(">");
+        self.start_category = 0;
+        self.start_scroll = 0;
+        self.start_selected = 0;
+        self.settings_open = false;
+        self.tray_open = false;
+        self.power_open = false;
+        self.wifi_open = false;
+        self.notif_open = false;
+        self.calendar_open = false;
+        self.context_open = false;
+    }
+
+    /// Command line when the start menu query is in `>command` mode.
+    fn start_command(&self) -> Option<String> {
+        let trimmed = self.start_query.trim_start();
+        let command = trimmed.strip_prefix('>')?.trim();
+        (!command.is_empty()).then(|| command.to_string())
+    }
+
+    fn launch_shell_command(&mut self, command: &str) {
+        match crate::services::apps::spawn_shell(command) {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                self.notify(
+                    tr("运行命令", "RUN COMMAND"),
+                    &clamp_text(command, 36),
+                    THEME.accent,
+                );
+            }
+            Err(err) => self.notify(
+                tr("运行失败", "RUN FAILED"),
+                &format!("{command} — {err}"),
+                THEME.danger,
+            ),
+        }
+    }
+
+    /// Opens or cycles the Alt+Tab switcher.
+    fn open_switcher(&mut self, reverse: bool) {
+        if self.switcher.is_some() {
+            self.advance_switcher(reverse);
+            return;
+        }
+        let infos: Vec<WindowInfo> = self
+            .wayland
+            .as_ref()
+            .map(|wayland| wayland.window_infos())
+            .unwrap_or_default();
+        let live: HashSet<u64> = infos
+            .iter()
+            .filter(|info| info.overlay.is_none())
+            .map(|info| info.id)
+            .collect();
+        let mut items: Vec<u64> = self
+            .recent_windows
+            .iter()
+            .copied()
+            .filter(|id| live.contains(id))
+            .collect();
+        for info in infos.iter().filter(|info| info.overlay.is_none()) {
+            if !items.contains(&info.id) {
+                items.push(info.id);
+            }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let index = if items.len() > 1 {
+            if reverse { items.len() - 1 } else { 1 }
+        } else {
+            0
+        };
+        self.switcher = Some(SwitcherState { items, index });
+        self.start_open = false;
+        self.context_open = false;
+        self.settings_open = false;
+        self.tray_open = false;
+        self.power_open = false;
+        self.wifi_open = false;
+        self.notif_open = false;
+        self.calendar_open = false;
+    }
+
+    fn advance_switcher(&mut self, reverse: bool) {
+        if let Some(state) = self.switcher.as_mut() {
+            let len = state.items.len();
+            if len > 0 {
+                state.index = if reverse {
+                    (state.index + len - 1) % len
+                } else {
+                    (state.index + 1) % len
+                };
+            }
+        }
+    }
+
+    fn select_switcher(&mut self, index: usize) {
+        if let Some(state) = self.switcher.take()
+            && let Some(id) = state.items.get(index).copied()
+        {
+            self.focus_window(id);
+        }
+    }
+
+    fn confirm_switcher(&mut self) {
+        if let Some(state) = self.switcher.take()
+            && let Some(id) = state.items.get(state.index).copied()
+        {
+            self.focus_window(id);
+        }
+    }
+
+    /// First visible window on a workspace, preferring unminimised ones.
+    fn first_window_on_workspace(&self, workspace: usize) -> Option<u64> {
+        let infos = self
+            .wayland
+            .as_ref()
+            .map(|wayland| visible_windows(wayland.window_infos()))
+            .unwrap_or_default();
+        let mut fallback = None;
+        for info in infos {
+            if info.overlay.is_some() {
+                continue;
+            }
+            let Some(state) = self.win_states.get(&info.id) else {
+                continue;
+            };
+            if state.workspace != workspace {
+                continue;
+            }
+            if !state.minimized {
+                return Some(info.id);
+            }
+            if fallback.is_none() {
+                fallback = Some(info.id);
+            }
+        }
+        fallback
+    }
+
+    fn switch_workspace(&mut self, index: usize) {
+        let index = index.min(WORKSPACES - 1);
+        if index == self.active_workspace {
+            return;
+        }
+        self.drag = None;
+        self.titlebar_click = None;
+        self.icon_drag = None;
+        self.active_workspace = index;
+        self.settings.workspace = index as u8;
+        self.settings.save();
+        self.synced_windows.clear();
+        self.wl_focus = self.first_window_on_workspace(index);
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(self.wl_focus));
+        }
+    }
+
+    fn move_focused_to_workspace(&mut self, target: usize) {
+        let target = target.min(WORKSPACES - 1);
+        let Some(id) = self.wl_focus else {
+            return;
+        };
+        if let Some(state) = self.win_states.get_mut(&id) {
+            state.workspace = target;
+        }
+        if target != self.active_workspace {
+            self.wl_focus = self.first_window_on_workspace(self.active_workspace);
+            if let Some(wayland) = self.wayland.as_ref() {
+                wayland.submit(WlInput::Focus(self.wl_focus));
+            }
+            let body = pick(
+                format!("窗口已移至工作区 {}", target + 1),
+                format!("Window moved to workspace {}", target + 1),
+            );
+            self.notify("WORKSPACE", &body, THEME.accent_dim);
+        }
+    }
+
+    /// Switches to `id`'s workspace, restores it and gives it focus.
+    fn focus_window(&mut self, id: u64) {
+        if let Some(state) = self.win_states.get(&id) {
+            let workspace = state.workspace.min(WORKSPACES - 1);
+            if workspace != self.active_workspace {
+                self.active_workspace = workspace;
+                self.settings.workspace = workspace as u8;
+                self.settings.save();
+                self.synced_windows.clear();
+            }
+        }
+        if let Some(state) = self.win_states.get_mut(&id) {
+            state.minimized = false;
+        }
+        self.wl_focus = Some(id);
+        self.recent_windows.retain(|entry| *entry != id);
+        self.recent_windows.push_front(id);
+        self.recent_windows.truncate(16);
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(Some(id)));
+        }
+    }
+
+    fn toggle_show_desktop(&mut self) {
+        let any_visible = self
+            .win_states
+            .values()
+            .any(|state| state.workspace == self.active_workspace && !state.minimized);
+        for state in self.win_states.values_mut() {
+            if state.workspace == self.active_workspace {
+                state.minimized = any_visible;
+            }
+        }
+        if any_visible {
+            self.wl_focus = None;
+        }
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(self.wl_focus));
+        }
+    }
+
+    fn minimize_focused(&mut self) {
+        let Some(id) = self.wl_focus else {
+            return;
+        };
+        if let Some(state) = self.win_states.get_mut(&id) {
+            state.minimized = true;
+        }
+        self.wl_focus = self.first_window_on_workspace(self.active_workspace);
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(self.wl_focus));
+        }
+    }
+
+    fn close_focused(&mut self) {
+        let Some(id) = self.wl_focus else {
+            return;
+        };
+        self.remember_window(id);
+        if let Some(state) = self.win_states.get_mut(&id) {
+            state.minimized = true;
+        }
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.close_window(id);
+        }
+        self.wl_focus = self.first_window_on_workspace(self.active_workspace);
+        if self.wl_focus == Some(id) {
+            self.wl_focus = None;
+        }
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(self.wl_focus));
+        }
+    }
+
+    fn snap_focused(&mut self, zone: SnapZone) {
+        let Some(id) = self.wl_focus else {
+            return;
+        };
+        self.apply_snap(id, zone);
+        self.remember_window(id);
+        self.synced_windows.remove(&id);
+    }
+
+    fn restore_or_minimize_focused(&mut self) {
+        let Some(id) = self.wl_focus else {
+            return;
+        };
+        let maximized = self
+            .win_states
+            .get(&id)
+            .is_some_and(|state| state.maximized);
+        if maximized {
+            self.toggle_maximize(id);
+        } else {
+            self.minimize_focused();
+        }
+    }
+
+    /// Applies a snap layout to `id` (maximised for `Top`, tiles otherwise).
+    fn apply_snap(&mut self, id: u64, zone: SnapZone) {
+        let screen = window_work_area(self.screen_size, &self.settings);
+        let (pos, size, maximized) = snap_geometry(screen, zone);
+        let workspace = self.active_workspace;
+        if let Some(state) = self.win_states.get_mut(&id) {
+            state.workspace = workspace;
+            state.minimized = false;
+            state.maximized = maximized;
+            if let Some(pos) = pos {
+                state.pos = Some(pos);
+            }
+            if let Some(size) = size {
+                state.size = Some(size);
+            }
+        }
+        self.wl_focus = Some(id);
+        if let Some(wayland) = self.wayland.as_ref() {
+            wayland.submit(WlInput::Focus(Some(id)));
+        }
+    }
+
+    /// Maximises or restores a window, remembering the restore geometry.
+    fn toggle_maximize(&mut self, id: u64) {
+        let (width, height) = self.screen_size;
+        let memory = self.win_memory.clone();
+        if let Some(state) = self.win_states.get_mut(&id) {
+            state.maximized = !state.maximized;
+            state.minimized = false;
+            if !state.maximized && state.pos.is_none() {
+                let size = memory.size.unwrap_or(vec2(width * 0.7, height * 0.58));
+                let pos = memory
+                    .pos
+                    .unwrap_or(pos2((width - size.x) * 0.5, (height - size.y) * 0.5));
+                state.pos = Some(pos);
+                state.size = Some(size);
+            }
+        }
+        self.wl_focus = Some(id);
+        self.remember_window(id);
+        self.synced_windows.remove(&id);
+    }
+
+    fn pointer_moved(&mut self, time: f32) {
+        if let Some(cursor) = self.cursor {
+            if let Some(region) = self.region_select.as_mut() {
+                region.current = cursor;
+            }
+            if self.pointer_down
+                && let Some(kind) = self.tray_drag
+            {
+                self.apply_slider(kind, cursor.x, time, false);
+            }
+        }
+    }
+
+    /// Updates a tray slider from the pointer x position.
+    fn apply_slider(&mut self, kind: SliderKind, x: f32, _time: f32, force: bool) {
+        let rect = match kind {
+            SliderKind::Volume => self.tray_volume_slider,
+            SliderKind::Brightness => self.tray_brightness_slider,
+        };
+        if rect.width() <= 0.0 {
+            return;
+        }
+        let ratio = ((x - rect.min.x) / rect.width()).clamp(0.0, 1.0);
+        let value = (ratio * 100.0).round() as u8;
+        if !force && self.tray_drag_value == Some(value) {
+            return;
+        }
+        self.tray_drag_value = Some(value);
+        match kind {
+            SliderKind::Volume => {
+                if self.audio.snapshot().available {
+                    self.audio.set_volume(value);
+                    self.show_osd(OsdKind::Volume, value, true);
+                } else {
+                    self.show_osd(OsdKind::Volume, 0, false);
+                }
+            }
+            SliderKind::Brightness => match self.power.set_brightness(value.max(1)) {
+                Some(applied) => self.show_osd(OsdKind::Brightness, applied, true),
+                None => self.show_osd(OsdKind::Brightness, 0, false),
+            },
+        }
+    }
+
+    fn finish_region_select(&mut self) {
+        let Some(region) = self.region_select.take() else {
+            return;
+        };
+        let Some(start) = region.start else {
+            return;
+        };
+        let end = region.current;
+        let x0 = start.x.min(end.x);
+        let y0 = start.y.min(end.y);
+        let x1 = start.x.max(end.x);
+        let y1 = start.y.max(end.y);
+        if x1 - x0 < 4.0 || y1 - y0 < 4.0 {
+            return;
+        }
+        let scale = self.ui_scale;
+        let (physical_w, physical_h) = self.physical_size;
+        if physical_w == 0 || physical_h == 0 {
+            return;
+        }
+        let px = ((x0 * scale).round() as i64).clamp(0, physical_w as i64 - 1) as u32;
+        let py = ((y0 * scale).round() as i64).clamp(0, physical_h as i64 - 1) as u32;
+        let pw = (((x1 - x0) * scale).round() as i64).clamp(1, (physical_w - px) as i64) as u32;
+        let ph = (((y1 - y0) * scale).round() as i64).clamp(1, (physical_h - py) as i64) as u32;
+        self.screenshot_region_request = Some((px, py, pw, ph));
+    }
+
+    fn shift_calendar_month(&mut self, delta: i32) {
+        let (mut year, mut month) = self.calendar_month;
+        if delta < 0 {
+            if month <= 1 {
+                month = 12;
+                year -= 1;
+            } else {
+                month -= 1;
+            }
+        } else {
+            if month >= 12 {
+                month = 1;
+                year += 1;
+            } else {
+                month += 1;
+            }
+        }
+        self.calendar_month = (year, month);
     }
 
     fn apply_setting(&mut self, action: SettingAction) {
@@ -6643,6 +8762,9 @@ impl Hud {
                 self.settings.terminal_alpha = value.clamp(5, 100);
             }
             SettingAction::WindowEffects(on) => self.settings.window_effects = on,
+            SettingAction::CursorAnimation(on) => self.settings.cursor_animation = on,
+            SettingAction::AutoLock(index) => self.settings.set_auto_lock_index(index),
+            SettingAction::NightLight(on) => self.settings.night_light = on,
             SettingAction::SoundPack(index) => {
                 self.settings.set_sound_pack_index(index);
                 self.sound
@@ -6710,12 +8832,30 @@ impl Hud {
             };
         }
         if self.notif_open {
-            let over = self.notif_close.contains(cursor) || self.notif_clear.contains(cursor);
+            let over = self.notif_close.contains(cursor)
+                || self.notif_clear.contains(cursor)
+                || self.notif_dnd.contains(cursor);
             return if over {
                 CursorKind::Hand
             } else {
                 CursorKind::Arrow
             };
+        }
+        if self.calendar_open {
+            let over = self.calendar_prev.contains(cursor) || self.calendar_next.contains(cursor);
+            return if over {
+                CursorKind::Hand
+            } else {
+                CursorKind::Arrow
+            };
+        }
+        if self.tray_open {
+            let over = self.tray_mute.contains(cursor)
+                || self.tray_volume_slider.contains(cursor)
+                || self.tray_brightness_slider.contains(cursor);
+            if over {
+                return CursorKind::Hand;
+            }
         }
         if self.power_open {
             return if self
@@ -6783,6 +8923,8 @@ impl Hud {
             }
             let over_button = bar.start.contains(cursor)
                 || bar.show_desktop.contains(cursor)
+                || bar.clock.contains(cursor)
+                || bar.workspaces.iter().any(|(_, rect)| rect.contains(cursor))
                 || bar.settings.contains(cursor)
                 || bar.lock.contains(cursor)
                 || bar.tray.contains(cursor)
@@ -6924,48 +9066,6 @@ fn wheel_x11_client(x: i32, y: i32, delta: i32) {
     });
 }
 
-fn modifier_mask(pressed: &HashSet<u16>) -> u32 {
-    let has = |codes: &[u16]| codes.iter().any(|code| pressed.contains(code));
-    let mut mask = 0;
-    if has(&[42, 54]) {
-        mask |= 1; // shift
-    }
-    if has(&[29, 97]) {
-        mask |= 4; // control
-    }
-    if has(&[56, 100]) {
-        mask |= 8; // alt
-    }
-    if has(&[125, 126]) {
-        mask |= 64; // super
-    }
-    mask
-}
-
-/// Colours used to paint the software cursor for the selected preset.
-#[derive(Clone, Copy)]
-struct CursorPaint {
-    stroke: Color32,
-    fill: Color32,
-}
-
-fn cursor_paint(style: CursorStyle) -> CursorPaint {
-    match style {
-        CursorStyle::Accent => CursorPaint {
-            stroke: THEME.accent,
-            fill: Color32::BLACK,
-        },
-        CursorStyle::White => CursorPaint {
-            stroke: Color32::WHITE,
-            fill: Color32::BLACK,
-        },
-        CursorStyle::Solid => CursorPaint {
-            stroke: Color32::BLACK,
-            fill: Color32::WHITE,
-        },
-    }
-}
-
 /// Rounds the bottom corners of a straight-alpha RGBA window texture in place.
 fn mask_bottom_corners(pixels: &mut [u8], width: u32, height: u32, corner: f32) {
     let w = width as usize;
@@ -7042,197 +9142,6 @@ fn bracket_frame(painter: &Painter, rect: Rect, color: Color32) {
     painter.rect_stroke(rect, 4.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
 }
 
-fn draw_cursor(painter: &Painter, cursor: Pos2, kind: CursorKind, scale: f32, style: CursorStyle) {
-    let s = scale.max(0.6);
-    let paint = cursor_paint(style);
-    match kind {
-        CursorKind::Arrow => draw_arrow_cursor(painter, cursor, s, paint),
-        CursorKind::Hand => draw_hand_cursor(painter, cursor, s, paint),
-        CursorKind::Move => draw_move_cursor(painter, cursor, s, paint),
-        CursorKind::Resize => draw_resize_cursor(painter, cursor, s, paint),
-        CursorKind::ResizeH => draw_h_resize_cursor(painter, cursor, s, paint),
-        CursorKind::ResizeV => draw_v_resize_cursor(painter, cursor, s, paint),
-        CursorKind::Text => draw_text_cursor(painter, cursor, s, paint),
-    }
-}
-
-fn draw_arrow_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let point = |x: f32, y: f32| cursor + vec2(x, y) * s;
-    let head = vec![
-        point(0.0, 0.0),
-        point(0.0, 17.0),
-        point(4.6, 12.4),
-        point(7.4, 11.4),
-        point(11.5, 11.8),
-    ];
-    let tail = vec![
-        point(4.6, 12.4),
-        point(6.9, 18.2),
-        point(9.6, 17.1),
-        point(7.4, 11.4),
-    ];
-    painter.add(Shape::convex_polygon(head, paint.fill, Stroke::NONE));
-    painter.add(Shape::convex_polygon(tail, paint.fill, Stroke::NONE));
-
-    let outline = [
-        point(0.0, 0.0),
-        point(0.0, 17.0),
-        point(4.6, 12.4),
-        point(6.9, 18.2),
-        point(9.6, 17.1),
-        point(7.4, 11.4),
-        point(11.5, 11.8),
-        point(0.0, 0.0),
-    ];
-    let stroke = Stroke::new((1.5 * s).min(2.6), paint.stroke);
-    for pair in outline.windows(2) {
-        painter.line_segment([pair[0], pair[1]], stroke);
-    }
-}
-
-/// Pointing hand for buttons, launchers and menu items.
-fn draw_hand_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let stroke = Stroke::new((1.3 * s).min(2.2), paint.stroke);
-    let palm = Rect::from_min_size(cursor + vec2(2.5, 8.0) * s, vec2(11.5, 10.0) * s);
-    painter.rect_filled(palm, 3.5 * s, paint.fill);
-    painter.rect_stroke(palm, 3.5 * s, stroke, StrokeKind::Inside);
-    let index = Rect::from_min_size(cursor + vec2(3.0, 0.0) * s, vec2(3.6, 10.0) * s);
-    painter.rect_filled(index, 1.8 * s, paint.fill);
-    painter.rect_stroke(index, 1.8 * s, stroke, StrokeKind::Inside);
-    let middle = Rect::from_min_size(cursor + vec2(7.0, 3.0) * s, vec2(3.2, 7.0) * s);
-    painter.rect_filled(middle, 1.6 * s, paint.fill);
-    painter.rect_stroke(middle, 1.6 * s, stroke, StrokeKind::Inside);
-    painter.add(Shape::convex_polygon(
-        vec![
-            cursor + vec2(2.5, 8.5) * s,
-            cursor + vec2(0.0, 10.0) * s,
-            cursor + vec2(1.0, 14.0) * s,
-            cursor + vec2(4.0, 12.0) * s,
-        ],
-        paint.fill,
-        stroke,
-    ));
-}
-
-/// Four-way arrow shown while dragging a window.
-fn draw_move_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let center = cursor + vec2(9.0, 9.0) * s;
-    let arm = 10.0 * s;
-    let wing = 3.4 * s;
-    let stroke = Stroke::new(1.2, paint.stroke);
-    for (dir, side) in [
-        (vec2(0.0, -1.0), vec2(1.0, 0.0)),
-        (vec2(0.0, 1.0), vec2(1.0, 0.0)),
-        (vec2(-1.0, 0.0), vec2(0.0, 1.0)),
-        (vec2(1.0, 0.0), vec2(0.0, 1.0)),
-    ] {
-        let tip = center + dir * arm;
-        let base = center + dir * (arm - wing * 1.9);
-        painter.add(Shape::convex_polygon(
-            vec![tip, base + side * wing, base - side * wing],
-            paint.fill,
-            stroke,
-        ));
-    }
-    painter.rect_filled(
-        Rect::from_center_size(center, vec2(2.4, 2.4) * s),
-        0.0,
-        paint.stroke,
-    );
-}
-
-/// Diagonal double arrow shown over the resize grip.
-fn draw_resize_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let start = cursor + vec2(1.0, 1.0) * s;
-    let end = cursor + vec2(13.0, 13.0) * s;
-    let stroke = Stroke::new(1.5, paint.stroke);
-    painter.line_segment([start, end], stroke);
-    let head = 4.6 * s;
-    let outline = Stroke::new(1.0, paint.stroke);
-    painter.add(Shape::convex_polygon(
-        vec![start, start + vec2(head, 0.0), start + vec2(0.0, head)],
-        paint.fill,
-        outline,
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![end, end - vec2(head, 0.0), end - vec2(0.0, head)],
-        paint.fill,
-        outline,
-    ));
-}
-
-/// Horizontal double arrow shown over the left/right window edges.
-fn draw_h_resize_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let half = 9.5 * s;
-    let left = cursor - vec2(half, 0.0);
-    let right = cursor + vec2(half, 0.0);
-    let stroke = Stroke::new(1.5, paint.stroke);
-    painter.line_segment([left, right], stroke);
-    let head = 4.6 * s;
-    let outline = Stroke::new(1.0, paint.stroke);
-    painter.add(Shape::convex_polygon(
-        vec![
-            left,
-            left + vec2(head, -head * 0.8),
-            left + vec2(head, head * 0.8),
-        ],
-        paint.fill,
-        outline,
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![
-            right,
-            right + vec2(-head, -head * 0.8),
-            right + vec2(-head, head * 0.8),
-        ],
-        paint.fill,
-        outline,
-    ));
-}
-
-/// Vertical double arrow shown over the bottom window edge.
-fn draw_v_resize_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let half = 9.5 * s;
-    let top = cursor - vec2(0.0, half);
-    let bottom = cursor + vec2(0.0, half);
-    let stroke = Stroke::new(1.5, paint.stroke);
-    painter.line_segment([top, bottom], stroke);
-    let head = 4.6 * s;
-    let outline = Stroke::new(1.0, paint.stroke);
-    painter.add(Shape::convex_polygon(
-        vec![
-            top,
-            top + vec2(-head * 0.8, head),
-            top + vec2(head * 0.8, head),
-        ],
-        paint.fill,
-        outline,
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![
-            bottom,
-            bottom + vec2(-head * 0.8, -head),
-            bottom + vec2(head * 0.8, -head),
-        ],
-        paint.fill,
-        outline,
-    ));
-}
-
-/// I-beam shown over the terminal / password field.
-fn draw_text_cursor(painter: &Painter, cursor: Pos2, s: f32, paint: CursorPaint) {
-    let stroke = Stroke::new(1.5, paint.stroke);
-    let x = cursor.x + 5.0 * s;
-    let top = cursor.y + 1.0 * s;
-    let bottom = cursor.y + 17.0 * s;
-    painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
-    painter.line_segment([pos2(x - 3.0 * s, top), pos2(x + 3.0 * s, top)], stroke);
-    painter.line_segment(
-        [pos2(x - 3.0 * s, bottom), pos2(x + 3.0 * s, bottom)],
-        stroke,
-    );
-}
-
 fn draw_window_frame(painter: &Painter, width: f32, height: f32) {
     let rect = Rect::from_min_max(pos2(5.0, 5.0), pos2(width - 5.0, height - 5.0));
     painter.rect_stroke(
@@ -7256,7 +9165,15 @@ fn draw_window_frame(painter: &Painter, width: f32, height: f32) {
     }
 }
 
-fn draw_topbar(painter: &Painter, width: f32, metrics: &MetricsSnapshot, fps: f32) {
+fn draw_topbar(
+    painter: &Painter,
+    width: f32,
+    metrics: &MetricsSnapshot,
+    fps: f32,
+    workspace: usize,
+    dnd: bool,
+    night_light: bool,
+) {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 56.0));
     painter.rect_filled(rect, 0.0, Color32::BLACK);
     painter.line_segment(
@@ -7283,10 +9200,22 @@ fn draw_topbar(painter: &Painter, width: f32, metrics: &MetricsSnapshot, fps: f3
         .map(|user| user.name)
         .unwrap_or_else(auth::current_user);
     let initial = user.chars().next().unwrap_or('k').to_ascii_lowercase();
+    let mut status = format!(
+        "{initial}@{}   ·   DRM/KMS   ·   TTY1   ·   WS {}/{}",
+        metrics.host,
+        workspace + 1,
+        WORKSPACES
+    );
+    if dnd {
+        status.push_str("   ·   DND");
+    }
+    if night_light {
+        status.push_str("   ·   NIGHT");
+    }
     painter.text(
         pos2(258.0, 28.0),
         Align2::LEFT_CENTER,
-        format!("{initial}@{}   ·   DRM/KMS   ·   TTY1", metrics.host),
+        status,
         FontId::monospace(9.5),
         THEME.muted,
     );
@@ -7469,19 +9398,63 @@ fn draw_app_icon(
             );
         }
         None => {
-            let letter = apps
-                .get(index)
-                .and_then(|app| app.name.chars().next())
-                .unwrap_or('?');
-            painter.text(
-                icon.center(),
-                Align2::CENTER_CENTER,
-                letter.to_string(),
-                FontId::monospace(side * 0.5),
-                THEME.accent,
-            );
+            let color = apps.get(index).map(|_| THEME.accent).unwrap_or(THEME.muted);
+            draw_generic_window_icon(painter, icon, color);
         }
     }
+}
+
+/// Heuristically maps a window to an application by its title or command name.
+fn match_window_app(info: &WindowInfo, apps: &[AppEntry]) -> Option<usize> {
+    let title = info.title.trim().to_lowercase();
+    if title.len() < 3 || matches!(title.as_str(), "x11-window" | "wl-surface" | "menu") {
+        return None;
+    }
+    apps.iter().position(|app| {
+        let name = app.name.to_lowercase();
+        let first = name.split_whitespace().next().unwrap_or("");
+        (!first.is_empty() && first.len() >= 3 && title.contains(first))
+            || (!name.is_empty() && title.contains(&name))
+            || app.command_name().is_some_and(|cmd| {
+                let cmd = cmd.to_lowercase();
+                cmd.len() >= 3 && title.contains(&cmd)
+            })
+    })
+}
+
+/// Generic application-window glyph (outline + title bar + prompt) used when
+/// no themed icon can be loaded, so status bars never fall back to text.
+fn draw_generic_window_icon(painter: &Painter, area: Rect, color: Color32) {
+    let side = area.width().min(area.height());
+    let rect = Rect::from_center_size(area.center(), vec2(side, side)).shrink(side * 0.14);
+    let radius = (side * 0.08).max(1.0);
+    painter.rect_stroke(
+        rect,
+        radius,
+        Stroke::new((side * 0.075).max(1.0), color),
+        StrokeKind::Inside,
+    );
+    let bar = rect.min.y + rect.height() * 0.28;
+    painter.line_segment(
+        [pos2(rect.min.x, bar), pos2(rect.max.x, bar)],
+        Stroke::new((side * 0.055).max(1.0), color.linear_multiply(0.75)),
+    );
+    if side < 18.0 {
+        return;
+    }
+    let cx = rect.center().x - rect.width() * 0.12;
+    let cy = rect.min.y + rect.height() * 0.64;
+    let w = rect.width() * 0.22;
+    let stroke = Stroke::new((side * 0.06).max(1.0), color);
+    painter.line_segment([pos2(cx - w, cy - w * 0.7), pos2(cx, cy)], stroke);
+    painter.line_segment([pos2(cx, cy), pos2(cx - w, cy + w * 0.7)], stroke);
+    painter.line_segment(
+        [
+            pos2(cx + w * 0.45, cy + w * 0.45),
+            pos2(cx + w * 1.35, cy + w * 0.45),
+        ],
+        stroke,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7499,6 +9472,11 @@ fn draw_statusbar_h(
     focused: Option<u64>,
     window_apps: &HashMap<u64, usize>,
     unread: usize,
+    audio: &AudioState,
+    power_state: &PowerState,
+    net: &NetState,
+    dnd: bool,
+    active_workspace: usize,
 ) -> StatusBarHits {
     let mut hits = StatusBarHits::default();
     painter.rect_filled(rect, 9.0, Color32::BLACK);
@@ -7552,6 +9530,44 @@ fn draw_statusbar_h(
     draw_show_desktop_glyph(painter, show, cursor);
     hits.show_desktop = show;
     x = show.max.x + 6.0;
+
+    // Virtual desktop switcher.
+    let ws_size = 15.0;
+    for index in 0..WORKSPACES {
+        let cell = Rect::from_min_size(pos2(x, mid_y - ws_size * 0.5), vec2(ws_size, ws_size));
+        let active = index == active_workspace;
+        let hovered = cursor.is_some_and(|cursor| cell.contains(cursor));
+        if active {
+            painter.rect_filled(cell, 3.0, THEME.accent_dim);
+        } else if hovered {
+            painter.rect_filled(cell, 3.0, THEME.panel_alt);
+        }
+        painter.rect_stroke(
+            cell,
+            3.0,
+            Stroke::new(
+                1.0,
+                if active {
+                    THEME.accent
+                } else if hovered {
+                    THEME.accent_dim
+                } else {
+                    THEME.line
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            cell.center(),
+            Align2::CENTER_CENTER,
+            (index + 1).to_string(),
+            FontId::monospace(8.0),
+            if active { THEME.accent } else { THEME.muted },
+        );
+        hits.workspaces.push((index, cell));
+        x = cell.max.x + 3.0;
+    }
+    x += 3.0;
 
     painter.line_segment(
         [pos2(x, mid_y - 7.0), pos2(x, mid_y + 7.0)],
@@ -7610,26 +9626,10 @@ fn draw_statusbar_h(
             continue;
         }
         let minimized = states.get(&info.id).is_some_and(|state| state.minimized);
-        let mapped = window_apps
-            .get(&info.id)
-            .copied()
-            .filter(|index| icons.get(*index).is_some_and(|icon| icon.is_some()));
-        // Icon-only buttons keep the bar tidy; unmapped windows fall back to a
-        // short slice of their title.
-        let (label, width) = match mapped {
-            Some(_) => (String::new(), 24.0),
-            None => {
-                let title = if info.title.is_empty() {
-                    "WINDOW"
-                } else {
-                    &info.title
-                };
-                let label = clamp_text(title, 10).to_string();
-                let width = (label.chars().count() as f32 * 5.4 + 14.0).clamp(56.0, 110.0);
-                (label, width)
-            }
-        };
-        let button = Rect::from_min_size(pos2(x, mid_y - 9.0), vec2(width, 18.0));
+        let mapped = window_apps.get(&info.id).copied();
+        // Icon-only buttons keep the bar tidy; windows that cannot be matched
+        // to an application get a generic window glyph instead of title text.
+        let button = Rect::from_min_size(pos2(x, mid_y - 9.0), vec2(24.0, 18.0));
         let active = focused == Some(info.id) && !minimized;
         let hovered = cursor.is_some_and(|cursor| button.contains(cursor));
         if active {
@@ -7647,23 +9647,16 @@ fn draw_statusbar_h(
                 THEME.accent,
             );
         }
-        let text_color = if minimized { THEME.muted } else { THEME.text };
+        // Keep the icon square inside the 18px task button.
+        let side = button.height() - 4.0;
+        let icon = Rect::from_center_size(button.center(), vec2(side, side));
         match mapped {
-            Some(index) => {
-                // Keep the icon square inside the 18px task button.
-                let side = button.height() - 4.0;
-                let icon = Rect::from_center_size(button.center(), vec2(side, side));
-                draw_app_icon(painter, icon, index, apps, icons);
-            }
-            None => {
-                painter.text(
-                    button.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::monospace(8.0),
-                    text_color,
-                );
-            }
+            Some(index) => draw_app_icon(painter, icon, index, apps, icons),
+            None => draw_generic_window_icon(
+                painter,
+                icon,
+                if minimized { THEME.muted } else { THEME.accent },
+            ),
         }
         hits.tasks.push((info.id, button));
         x = button.max.x + 3.0;
@@ -7698,19 +9691,32 @@ fn draw_statusbar_h(
     );
     let mut rx = clock_right - 56.0;
 
-    // Network glyph opens the Wi-Fi panel.
+    // Network glyph (wired/wireless) opens the network panel.
     hits.wifi = Rect::from_center_size(pos2(rx, mid_y), vec2(18.0, rect.height() - 8.0));
     if cursor.is_some_and(|cursor| hits.wifi.contains(cursor)) {
         painter.rect_filled(hits.wifi, 4.0, THEME.panel_alt);
     }
-    draw_wifi(painter, pos2(rx, mid_y - 1.0), 8.0);
+    draw_network_glyph(painter, pos2(rx, mid_y - 1.0), 8.0, &net.iface);
     rx -= 18.0;
 
     // Volume and battery share the tray popup target.
     let volume = Rect::from_center_size(pos2(rx, mid_y), vec2(18.0, rect.height() - 8.0));
-    draw_volume(painter, pos2(rx, mid_y - 1.0), 8.0);
+    draw_volume_state(
+        painter,
+        pos2(rx, mid_y - 1.0),
+        8.0,
+        audio.volume,
+        audio.muted,
+        audio.available,
+    );
     rx -= 16.0;
-    draw_battery(painter, pos2(rx, mid_y - 1.0), 9.0);
+    draw_battery_state(
+        painter,
+        pos2(rx, mid_y - 1.0),
+        9.0,
+        power_state.battery.as_ref(),
+        power_state.on_ac,
+    );
     hits.tray = Rect::from_min_max(
         pos2(rx - 9.0, rect.min.y + 4.0),
         pos2(volume.max.x, rect.max.y - 4.0),
@@ -7719,6 +9725,10 @@ fn draw_statusbar_h(
         painter.rect_filled(hits.tray, 4.0, THEME.panel_alt);
     }
     rx -= 22.0;
+    hits.clock = Rect::from_min_max(
+        pos2(clock_right - 48.0, rect.min.y + 4.0),
+        pos2(clock_right, rect.max.y - 4.0),
+    );
 
     // Notification bell with an unread badge.
     hits.bell = Rect::from_center_size(pos2(rx, mid_y), vec2(18.0, rect.height() - 8.0));
@@ -7726,8 +9736,8 @@ fn draw_statusbar_h(
     if bell_hovered {
         painter.rect_filled(hits.bell, 4.0, THEME.panel_alt);
     }
-    draw_bell(painter, hits.bell, bell_hovered);
-    if unread > 0 {
+    draw_bell(painter, hits.bell, bell_hovered, dnd);
+    if unread > 0 && !dnd {
         painter.circle_filled(hits.bell.right_top() + vec2(-3.0, 4.0), 2.4, THEME.warn);
     }
     rx -= 20.0;
@@ -7803,6 +9813,11 @@ fn draw_statusbar_v(
     focused: Option<u64>,
     window_apps: &HashMap<u64, usize>,
     unread: usize,
+    audio: &AudioState,
+    power_state: &PowerState,
+    net: &NetState,
+    dnd: bool,
+    active_workspace: usize,
 ) -> StatusBarHits {
     let mut hits = StatusBarHits::default();
     painter.rect_filled(rect, 9.0, Color32::BLACK);
@@ -7821,7 +9836,7 @@ fn draw_statusbar_v(
     let cell = (rect.width() - 8.0).max(10.0);
     let mut y = rect.min.y + 6.0;
     // Bottom area reserved for the lock/settings glyphs and the clock.
-    let bottom_top = rect.max.y - 148.0;
+    let bottom_top = rect.max.y - 172.0;
 
     // Start button (logo).
     let start = Rect::from_center_size(pos2(cx, y + cell * 0.5), vec2(cell, cell));
@@ -7857,6 +9872,46 @@ fn draw_statusbar_v(
     draw_show_desktop_glyph(painter, show, cursor);
     hits.show_desktop = show;
     y = show.max.y + 6.0;
+
+    // 2×2 virtual desktop switcher.
+    let ws_size = 12.0;
+    let ws_gap = 3.0;
+    let ws_width = ws_size * 2.0 + ws_gap;
+    let ws_left = cx - ws_width * 0.5;
+    for index in 0..WORKSPACES {
+        let col = (index % 2) as f32;
+        let row = (index / 2) as f32;
+        let cell_rect = Rect::from_min_size(
+            pos2(
+                ws_left + col * (ws_size + ws_gap),
+                y + row * (ws_size + ws_gap),
+            ),
+            vec2(ws_size, ws_size),
+        );
+        let active = index == active_workspace;
+        let hovered = cursor.is_some_and(|cursor| cell_rect.contains(cursor));
+        if active {
+            painter.rect_filled(cell_rect, 2.0, THEME.accent_dim);
+        } else if hovered {
+            painter.rect_filled(cell_rect, 2.0, THEME.panel_alt);
+        }
+        painter.rect_stroke(
+            cell_rect,
+            2.0,
+            Stroke::new(1.0, if active { THEME.accent } else { THEME.line }),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            cell_rect.center(),
+            Align2::CENTER_CENTER,
+            (index + 1).to_string(),
+            FontId::monospace(6.5),
+            if active { THEME.accent } else { THEME.muted },
+        );
+        hits.workspaces.push((index, cell_rect));
+        y = (cell_rect.max.y + 1.0).max(y);
+    }
+    y += 5.0;
 
     painter.line_segment(
         [pos2(rect.min.x + 6.0, y), pos2(rect.max.x - 6.0, y)],
@@ -7911,10 +9966,7 @@ fn draw_statusbar_v(
             continue;
         }
         let minimized = states.get(&info.id).is_some_and(|state| state.minimized);
-        let mapped = window_apps
-            .get(&info.id)
-            .copied()
-            .filter(|index| icons.get(*index).is_some_and(|icon| icon.is_some()));
+        let mapped = window_apps.get(&info.id).copied();
         let button = Rect::from_center_size(pos2(cx, y + cell * 0.5), vec2(cell, cell));
         let active = focused == Some(info.id) && !minimized;
         let hovered = cursor.is_some_and(|cursor| button.contains(cursor));
@@ -7937,16 +9989,11 @@ fn draw_statusbar_v(
         }
         match mapped {
             Some(index) => draw_app_icon(painter, button, index, apps, icons),
-            None => {
-                let letter = info.title.chars().next().unwrap_or('?');
-                painter.text(
-                    button.center(),
-                    Align2::CENTER_CENTER,
-                    letter.to_string(),
-                    FontId::monospace(cell * 0.5),
-                    if minimized { THEME.muted } else { THEME.text },
-                );
-            }
+            None => draw_generic_window_icon(
+                painter,
+                button.shrink(2.0),
+                if minimized { THEME.muted } else { THEME.accent },
+            ),
         }
         hits.tasks.push((info.id, button));
         y += cell + 3.0;
@@ -7969,6 +10016,10 @@ fn draw_statusbar_v(
             THEME.accent,
         );
     }
+    hits.clock = Rect::from_min_max(
+        pos2(rect.min.x + 2.0, clock_top),
+        pos2(rect.max.x - 2.0, clock_top + clock_height),
+    );
     by = clock_top - 6.0;
     let lock = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
     by -= tool + 3.0;
@@ -7979,6 +10030,8 @@ fn draw_statusbar_v(
     let bell = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
     by -= tool + 3.0;
     let wifi = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
+    by -= tool + 3.0;
+    let tray = Rect::from_center_size(pos2(cx, by - tool * 0.45), vec2(tool * 1.6, tool * 0.8));
     for (button, is_gear) in [(gear, true), (lock, false)] {
         let hovered = cursor.is_some_and(|cursor| button.contains(cursor));
         if hovered {
@@ -7999,20 +10052,40 @@ fn draw_statusbar_v(
     if bell_hovered {
         painter.rect_filled(bell, 3.0, THEME.panel_alt);
     }
-    draw_bell(painter, bell, bell_hovered);
-    if unread > 0 {
+    draw_bell(painter, bell, bell_hovered, dnd);
+    if unread > 0 && !dnd {
         painter.circle_filled(bell.right_top() + vec2(-3.0, 4.0), 2.4, THEME.warn);
     }
     let wifi_hovered = cursor.is_some_and(|cursor| wifi.contains(cursor));
     if wifi_hovered {
         painter.rect_filled(wifi, 3.0, THEME.panel_alt);
     }
-    draw_wifi(painter, wifi.center(), 7.0);
+    draw_network_glyph(painter, wifi.center(), 7.0, &net.iface);
+    let tray_hovered = cursor.is_some_and(|cursor| tray.contains(cursor));
+    if tray_hovered {
+        painter.rect_filled(tray, 3.0, THEME.panel_alt);
+    }
+    draw_battery_state(
+        painter,
+        pos2(tray.min.x + 7.0, tray.center().y - 1.0),
+        6.5,
+        power_state.battery.as_ref(),
+        power_state.on_ac,
+    );
+    draw_volume_state(
+        painter,
+        pos2(tray.max.x - 7.0, tray.center().y - 1.0),
+        5.5,
+        audio.volume,
+        audio.muted,
+        audio.available,
+    );
     hits.settings = gear.expand(2.0);
     hits.lock = lock.expand(2.0);
     hits.power = power.expand(2.0);
     hits.bell = bell.expand(2.0);
     hits.wifi = wifi.expand(2.0);
+    hits.tray = tray.expand(2.0);
     hits
 }
 
@@ -8029,7 +10102,11 @@ fn popup_rect(anchor: Rect, screen: Rect, width: f32, height: f32) -> Rect {
         screen.min.y + 6.0,
         (screen.max.y - 6.0 - height).max(screen.min.y + 6.0),
     );
-    Rect::from_min_size(pos2(right - width, top), vec2(width, height))
+    let left = (right - width).clamp(
+        screen.min.x + 6.0,
+        (screen.max.x - 6.0 - width).max(screen.min.x + 6.0),
+    );
+    Rect::from_min_size(pos2(left, top), vec2(width, height))
 }
 
 fn popup_button(painter: &Painter, rect: Rect, label: &str, hovered: bool, tone: Color32) {
@@ -8057,9 +10134,68 @@ fn popup_button(painter: &Painter, rect: Rect, label: &str, hovered: bool, tone:
     );
 }
 
-/// Notification bell glyph with a small clapper.
-fn draw_bell(painter: &Painter, rect: Rect, hovered: bool) {
-    let color = if hovered {
+/// Horizontal mixer slider used by the tray and the volume/brightness OSD.
+fn draw_slider(painter: &Painter, rect: Rect, fraction: f32, enabled: bool, hot: bool) {
+    let fraction = fraction.clamp(0.0, 1.0);
+    painter.rect_filled(rect, 4.0, THEME.panel_alt);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(1.0, if hot { THEME.accent_dim } else { THEME.line }),
+        StrokeKind::Inside,
+    );
+    if enabled && fraction > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(rect.width() * fraction, rect.height())),
+            4.0,
+            if hot { THEME.accent } else { THEME.accent_dim },
+        );
+    }
+    let knob_x = rect.min.x + rect.width() * fraction;
+    painter.circle_filled(
+        pos2(
+            knob_x.clamp(rect.min.x + 4.0, rect.max.x - 4.0),
+            rect.center().y,
+        ),
+        5.5,
+        if !enabled {
+            THEME.muted
+        } else if hot {
+            THEME.accent
+        } else {
+            THEME.text
+        },
+    );
+    painter.circle_filled(
+        pos2(
+            knob_x.clamp(rect.min.x + 4.0, rect.max.x - 4.0),
+            rect.center().y,
+        ),
+        2.0,
+        Color32::BLACK,
+    );
+}
+
+/// Sun glyph for brightness controls.
+fn draw_sun_glyph(painter: &Painter, center: Pos2, radius: f32) {
+    painter.circle_filled(center, radius * 0.42, THEME.accent_dim);
+    painter.circle_stroke(center, radius * 0.72, Stroke::new(1.0, THEME.accent_dim));
+    for step in 0..8 {
+        let angle = step as f32 / 8.0 * std::f32::consts::TAU;
+        let (sin, cos) = angle.sin_cos();
+        let dir = vec2(cos, sin);
+        painter.line_segment(
+            [center + dir * radius * 0.85, center + dir * radius * 1.25],
+            Stroke::new(1.0, THEME.accent_dim),
+        );
+    }
+}
+
+/// Notification bell glyph with a small clapper; muted for do-not-disturb.
+fn draw_bell(painter: &Painter, rect: Rect, hovered: bool, muted: bool) {
+    let color = if muted {
+        THEME.muted
+    } else if hovered {
         THEME.accent
     } else {
         THEME.accent_dim
@@ -8081,6 +10217,15 @@ fn draw_bell(painter: &Painter, rect: Rect, hovered: bool) {
         Stroke::new(1.1, color),
     );
     painter.circle_filled(pos2(center.x, center.y + w * 1.1), 1.2, color);
+    if muted {
+        painter.line_segment(
+            [
+                pos2(center.x - w * 1.1, center.y + w * 1.1),
+                pos2(center.x + w * 1.1, center.y - w * 1.1),
+            ],
+            Stroke::new(1.1, THEME.warn),
+        );
+    }
 }
 
 /// Four-bar signal strength indicator for a Wi-Fi network row.
@@ -8141,6 +10286,63 @@ fn draw_lock_glyph(painter: &Painter, rect: Rect) {
     painter.add(Shape::line(shackle, Stroke::new(1.1, THEME.accent_dim)));
 }
 
+/// Picks the wired or wireless glyph for the default-route interface.
+fn draw_network_glyph(painter: &Painter, center: Pos2, radius: f32, iface: &str) {
+    if iface.is_empty() {
+        draw_ethernet(painter, center, radius, true);
+    } else if crate::services::netmon::iface_is_wireless(iface) {
+        draw_wifi(painter, center, radius);
+    } else {
+        draw_ethernet(painter, center, radius, false);
+    }
+}
+
+/// RJ45 port glyph used when the default route runs over an Ethernet NIC.
+fn draw_ethernet(painter: &Painter, center: Pos2, radius: f32, offline: bool) {
+    let line = if offline {
+        THEME.muted
+    } else {
+        THEME.accent_dim
+    };
+    let hot = if offline { THEME.muted } else { THEME.accent };
+    let port = Rect::from_center_size(
+        center + vec2(0.0, -radius * 0.2),
+        vec2(radius * 1.5, radius * 1.05),
+    );
+    painter.rect_stroke(port, 1.5, Stroke::new(1.0, line), StrokeKind::Inside);
+    let pin_top = port.min.y + port.height() * 0.26;
+    let pin_bottom = port.min.y + port.height() * 0.66;
+    for offset in [-0.28f32, 0.0, 0.28] {
+        let x = port.center().x + offset * port.width();
+        painter.line_segment(
+            [pos2(x, pin_top), pos2(x, pin_bottom)],
+            Stroke::new(1.0, hot),
+        );
+    }
+    // Latch tab and cable stub below the port.
+    let tab = Rect::from_center_size(
+        pos2(port.center().x, port.max.y + radius * 0.2),
+        vec2(radius * 0.62, radius * 0.28),
+    );
+    painter.rect_filled(tab, 0.6, hot);
+    painter.line_segment(
+        [
+            pos2(port.center().x, tab.max.y),
+            pos2(port.center().x, center.y + radius * 0.92),
+        ],
+        Stroke::new(1.0, line),
+    );
+    if offline {
+        painter.line_segment(
+            [
+                center + vec2(-radius * 0.85, radius * 0.8),
+                center + vec2(radius * 0.85, -radius * 0.85),
+            ],
+            Stroke::new(1.0, THEME.muted),
+        );
+    }
+}
+
 fn draw_wifi(painter: &Painter, center: Pos2, radius: f32) {
     let dot = center + vec2(0.0, radius * 0.55);
     painter.circle_filled(dot, 1.0, THEME.accent);
@@ -8155,7 +10357,20 @@ fn draw_wifi(painter: &Painter, center: Pos2, radius: f32) {
     }
 }
 
-fn draw_volume(painter: &Painter, center: Pos2, radius: f32) {
+/// Speaker glyph reflecting the real output volume/mute state.
+fn draw_volume_state(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    volume: u8,
+    muted: bool,
+    available: bool,
+) {
+    let color = if !available || muted {
+        THEME.muted
+    } else {
+        THEME.accent_dim
+    };
     painter.add(Shape::convex_polygon(
         vec![
             center + vec2(-radius, -2.0),
@@ -8165,38 +10380,107 @@ fn draw_volume(painter: &Painter, center: Pos2, radius: f32) {
             center + vec2(-radius + 3.0, 2.0),
             center + vec2(-radius, 2.0),
         ],
-        THEME.accent_dim,
+        color,
         Stroke::NONE,
     ));
-    let mut arc = Vec::new();
-    for index in 0..=6 {
-        let angle = -0.9 + index as f32 / 6.0 * 1.8;
-        arc.push(center + vec2(angle.cos(), angle.sin()) * (radius * 0.9));
+    if !available {
+        painter.line_segment(
+            [
+                center + vec2(-radius * 0.5, -radius * 0.8),
+                center + vec2(radius * 0.9, radius * 0.8),
+            ],
+            Stroke::new(1.0, THEME.muted),
+        );
+        return;
     }
-    painter.add(Shape::line(arc, Stroke::new(1.0, THEME.accent_dim)));
+    if muted {
+        let cross = radius * 0.55;
+        let origin = center + vec2(radius * 0.25, 0.0);
+        painter.line_segment(
+            [origin + vec2(-cross, -cross), origin + vec2(cross, cross)],
+            Stroke::new(1.3, THEME.warn),
+        );
+        painter.line_segment(
+            [origin + vec2(cross, -cross), origin + vec2(-cross, cross)],
+            Stroke::new(1.3, THEME.warn),
+        );
+        return;
+    }
+    let arcs = match volume {
+        0 => 0,
+        1..=40 => 1,
+        _ => 2,
+    };
+    for step in 1..=arcs {
+        let mut prev = None;
+        for index in 0..=8 {
+            let angle = -0.85 + index as f32 / 8.0 * 1.7;
+            let point = center
+                + vec2(
+                    angle.cos() * radius * (0.35 + step as f32 * 0.45),
+                    angle.sin() * radius * (0.35 + step as f32 * 0.45),
+                );
+            if let Some(last) = prev {
+                painter.line_segment([last, point], Stroke::new(1.0, THEME.accent));
+            }
+            prev = Some(point);
+        }
+    }
 }
 
-fn draw_battery(painter: &Painter, center: Pos2, radius: f32) {
+/// Battery glyph filled to the real charge level, coloured by urgency.
+fn draw_battery_state(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    battery: Option<&Battery>,
+    on_ac: bool,
+) {
     let body = Rect::from_center_size(center + vec2(-1.0, 0.0), vec2(radius * 1.6, radius));
+    let (color, fill, charging) = match battery {
+        Some(battery) => {
+            let color = if battery.percent <= 15 {
+                THEME.danger
+            } else if battery.percent <= 30 {
+                THEME.warn
+            } else {
+                THEME.accent
+            };
+            (color, battery.percent as f32 / 100.0, battery.charging())
+        }
+        None => (THEME.muted, if on_ac { 0.85 } else { 0.0 }, false),
+    };
     painter.rect_stroke(
         body,
         1.0,
-        Stroke::new(1.0, THEME.accent_dim),
+        Stroke::new(1.0, color.linear_multiply(0.8)),
         egui::StrokeKind::Inside,
     );
-    painter.rect_filled(
-        Rect::from_min_size(
-            body.min + vec2(1.0, 1.0),
-            vec2(body.width() * 0.6, body.height() - 2.0),
-        ),
-        0.0,
-        THEME.accent,
-    );
+    let inner = Rect::from_min_size(body.min + vec2(1.0, 1.0), body.size() - vec2(2.0, 2.0));
+    if fill > 0.0 {
+        painter.rect_filled(
+            Rect::from_min_size(
+                inner.min,
+                vec2(inner.width() * fill.clamp(0.0, 1.0), inner.height()),
+            ),
+            0.0,
+            color,
+        );
+    }
     painter.rect_filled(
         Rect::from_min_size(pos2(body.max.x, body.center().y - 2.0), vec2(1.5, 4.0)),
         0.0,
-        THEME.accent_dim,
+        color.linear_multiply(0.8),
     );
+    if charging {
+        let bolt = vec![
+            center + vec2(0.8, -radius * 0.34),
+            center + vec2(-0.8, 0.2),
+            center + vec2(0.4, 0.2),
+            center + vec2(-0.5, radius * 0.42),
+        ];
+        painter.add(Shape::line(bolt, Stroke::new(1.1, Color32::BLACK)));
+    }
 }
 
 /// Power symbol: an open circle with a stem, like a hardware power button.
@@ -8243,6 +10527,133 @@ fn draw_win_glyph(painter: &Painter, rect: Rect, kind: WinButton, hovered: bool)
             painter.line_segment([inner.right_top(), inner.left_bottom()], stroke);
         }
     }
+}
+
+/// Full logical screen rectangle for the current interface scale.
+fn screen_bounds((width, height): (f32, f32)) -> Rect {
+    Rect::from_min_size(Pos2::ZERO, vec2(width, height))
+}
+
+/// Usable window area: everything below the top bar and inside status bars.
+fn window_work_area((width, height): (f32, f32), settings: &Settings) -> Rect {
+    let edges = settings.bar_edges();
+    let bar = STATUS_BAR_HEIGHT + STATUS_BAR_MARGIN;
+    let top = TOP_BAR_HEIGHT
+        + if edges.contains(&BarEdge::Top) {
+            bar
+        } else {
+            0.0
+        };
+    let bottom = if edges.contains(&BarEdge::Bottom) {
+        bar
+    } else {
+        0.0
+    };
+    let left = if edges.contains(&BarEdge::Left) {
+        bar
+    } else {
+        0.0
+    };
+    let right = if edges.contains(&BarEdge::Right) {
+        bar
+    } else {
+        0.0
+    };
+    Rect::from_min_max(
+        pos2(left, top),
+        pos2(
+            (width - right).max(left + 200.0).min(width),
+            (height - bottom).max(top + 150.0).min(height),
+        ),
+    )
+}
+
+/// Edge/corner under the pointer during a window drag.
+fn snap_zone(cursor: Pos2, screen: Rect) -> Option<SnapZone> {
+    const EDGE: f32 = 12.0;
+    if screen.width() <= 0.0 || screen.height() <= 0.0 {
+        return None;
+    }
+    let left = cursor.x <= screen.min.x + EDGE;
+    let right = cursor.x >= screen.max.x - EDGE;
+    let top = cursor.y <= screen.min.y + EDGE;
+    match (left, right, top) {
+        (true, _, true) => Some(SnapZone::TopLeft),
+        (_, true, true) => Some(SnapZone::TopRight),
+        (true, false, false) => Some(SnapZone::Left),
+        (false, true, false) => Some(SnapZone::Right),
+        (false, false, true) => Some(SnapZone::Top),
+        _ => None,
+    }
+}
+
+/// Target rectangle for a snap zone (also used by the drag preview).
+fn snap_rect(screen: Rect, zone: SnapZone) -> Rect {
+    let width = screen.width();
+    let height = screen.height();
+    let (x, y, w, h) = match zone {
+        SnapZone::Left => (0.0, 0.0, width * 0.5, height),
+        SnapZone::Right => (width * 0.5, 0.0, width * 0.5, height),
+        SnapZone::Top => (0.0, 0.0, width, height),
+        SnapZone::TopLeft => (0.0, 0.0, width * 0.5, height * 0.5),
+        SnapZone::TopRight => (width * 0.5, 0.0, width * 0.5, height * 0.5),
+    };
+    Rect::from_min_size(screen.min + vec2(x, y), vec2(w, h))
+}
+
+/// Returns `(pos, size, maximized)` to apply when snapping a window.
+fn snap_geometry(screen: Rect, zone: SnapZone) -> (Option<Pos2>, Option<egui::Vec2>, bool) {
+    if zone == SnapZone::Top {
+        return (None, None, true);
+    }
+    let target = snap_rect(screen, zone);
+    (Some(target.min), Some(target.size()), false)
+}
+
+/// Current local date as `(year, month, day, weekday)` with Sunday = 0.
+fn today_parts() -> (i32, u32, u32, u32) {
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        (
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+            tm.tm_wday.max(0) as u32,
+        )
+    }
+}
+
+fn current_year_month() -> (i32, u32) {
+    let (year, month, _, _) = today_parts();
+    (year, month)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Weekday of the first day of a month, Sunday = 0 (Zeller/Sakamoto).
+fn weekday_of(year: i32, month: u32, day: u32) -> u32 {
+    const TABLE: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let mut y = year;
+    if month < 3 {
+        y -= 1;
+    }
+    let w = (y + y / 4 - y / 100 + y / 400 + TABLE[(month - 1) as usize] + day as i32) % 7;
+    w.rem_euclid(7) as u32
 }
 
 /// Drops tiny auxiliary top-levels (AT-SPI helpers, hidden scratch windows)
@@ -8379,5 +10790,61 @@ fn clock_parts() -> (String, String) {
             format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
             format!("{:02}/{:02} {}", tm.tm_mon + 1, tm.tm_mday, day),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calendar_math() {
+        // 2026-12-01 is a Tuesday (Sunday = 0).
+        assert_eq!(weekday_of(2026, 12, 1), 2);
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2100, 2), 28);
+        assert_eq!(days_in_month(2000, 2), 29);
+    }
+
+    #[test]
+    fn snap_zones() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        assert_eq!(snap_zone(pos2(4.0, 400.0), screen), Some(SnapZone::Left));
+        assert_eq!(
+            snap_zone(pos2(1276.0, 400.0), screen),
+            Some(SnapZone::Right)
+        );
+        assert_eq!(snap_zone(pos2(600.0, 5.0), screen), Some(SnapZone::Top));
+        assert_eq!(snap_zone(pos2(6.0, 8.0), screen), Some(SnapZone::TopLeft));
+        assert_eq!(snap_zone(pos2(640.0, 400.0), screen), None);
+    }
+
+    #[test]
+    fn snap_geometry_halves_and_quarters() {
+        let work = Rect::from_min_max(pos2(0.0, 56.0), pos2(1280.0, 763.0));
+        let left = snap_rect(work, SnapZone::Left);
+        assert_eq!(left.min, pos2(0.0, 56.0));
+        assert_eq!(left.width(), 640.0);
+        assert_eq!(left.height(), 707.0);
+        let top_right = snap_rect(work, SnapZone::TopRight);
+        assert_eq!(top_right.min, pos2(640.0, 56.0));
+        assert_eq!(top_right.width(), 640.0);
+        assert_eq!(top_right.size().y, 353.5);
+        let (_, _, maximized) = snap_geometry(work, SnapZone::Top);
+        assert!(maximized);
+        let (pos, size, maximized) = snap_geometry(work, SnapZone::Right);
+        assert!(!maximized);
+        assert_eq!(pos, Some(pos2(640.0, 56.0)));
+        assert_eq!(size, Some(vec2(640.0, 707.0)));
+    }
+
+    #[test]
+    fn work_area_reserves_chrome() {
+        let settings = Settings::default();
+        let work = window_work_area((1280.0, 800.0), &settings);
+        assert_eq!(work.min.y, TOP_BAR_HEIGHT);
+        assert_eq!(work.max.y, 800.0 - STATUS_BAR_HEIGHT - STATUS_BAR_MARGIN);
     }
 }

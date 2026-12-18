@@ -1,4 +1,5 @@
 pub mod apps;
+pub mod audio;
 pub mod auth;
 pub mod capture;
 pub mod display;
@@ -6,6 +7,8 @@ pub mod gl;
 pub mod input;
 pub mod location;
 pub mod netmon;
+pub mod notify;
+pub mod power;
 pub mod session;
 pub mod settings;
 pub mod sound;

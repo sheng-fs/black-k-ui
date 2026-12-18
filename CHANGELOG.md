@@ -12,6 +12,108 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Additional UI translations and fonts
 - More theme presets
 
+## [0.4.0] - 2026-12-18
+
+### Added
+
+- **Window management parity**:
+  - Four virtual desktops with clickable numbered indicators in the status bars
+    and `Super+1..4` / `Super+Shift+1..4` to switch or move the focused window.
+    The active workspace is persisted; apps launched from the menu open on the
+    current desktop and hidden workspaces keep their window state.
+  - `Alt+Tab` window switcher overlay with app icons, titles and workspace tags
+    (`Tab` cycles, release `Alt` to confirm, `Esc` cancels).
+  - Edge snapping while dragging with a live preview (left/right halves,
+    top-left/top-right quarters, top to maximize), plus keyboard snapping via
+    `Super+Left/Right/Up/Down`, double-click titlebar to maximize/restore,
+    `Super+M` minimize, `Super+Q` close, `Super+D` show desktop and `Super+E`
+    file manager.
+  - Window work area now respects the top bar and enabled status bars, so
+    maximised and snapped windows no longer hide the HUD chrome.
+- **Real system controls**:
+  - Audio service (`src/services/audio.rs`) with PipeWire (`wpctl`), PulseAudio
+    (`pactl`) and ALSA (`amixer`) backends, debounced/filtered for slider drags,
+    targeting the signed-in user's session runtime dir.
+  - Battery and backlight service (`src/services/power.rs`) reading sysfs,
+    estimating remaining time and driving the backlight slider. When no
+    hardware backlight exists (VMs, desktops) the slider falls back to software
+    dimming (`BRIGHTNESS · SW`).
+  - Redesigned tray popup: interface/IP and rates, volume + mute, brightness
+    and battery status, running apps with `WS`/`MIN` tags; sliders support
+    click-drag and mouse wheel.
+  - Status-bar network glyph now reflects the default-route NIC type: wired
+    (RJ45) for Ethernet, Wi-Fi for wireless, slashed when offline. Volume and
+    battery glyphs reflect real state and charge.
+  - The mixer helper now locates `XDG_RUNTIME_DIR` even when the HUD runs as a
+    root systemd session, and ignores single missed polls while PipeWire
+    restarts.
+  - Volume/brightness media keys (`KEY_MUTE`/`KEY_VOLUME*`/`KEY_BRIGHTNESS*`)
+    with a transient on-screen display (OSD).
+- **Desktop notifications**: a D-Bus `org.freedesktop.Notifications` server
+  (`src/services/notify.rs`) on the session bus, with transient top-right
+  toast cards, urgency colouring, message-centre integration and a persisted
+  **Do Not Disturb** toggle (notification panel footer, `dnd=true`, top-bar
+  `DND` indicator, muted bell glyph). The private session bus now uses a
+  world-connectable socket so root-launched and user-launched apps share it.
+- **Clock calendar popup**: clicking the clock opens a month grid
+  (Monday-first, today highlighted) with `<` / `>` navigation (`Esc` closes).
+- **Command runner**: `Alt+F2` (or typing `>` in the start menu) shows an
+  inline `RUN // <command>` row; `Enter` executes it in the session shell and
+  reports the result as a notification.
+- **Start menu keyboard navigation**: `↑`/`↓` select, `Enter` launches the
+  selected result, and the list auto-scrolls to keep the selection visible.
+- **Screenshot region capture**: `Shift+PrintScreen` opens a dimmed interactive
+  selector; dragging saves just that region as PNG (also validated and
+  chowned to the session user, like full screenshots).
+- **Bitmap animated cursors**: the procedural cursor renderer was captured
+  into PNG sprite sheets under `assets/cursors/` (7 shapes × outline/solid
+  variants × 8 frames, 72×72 px per frame, 36 pt logical canvas with captured
+  hotspot). Runtime drawing now uses these textures with accent tinting and
+  animation: breathing glow + subtle scale pulse for arrow/hand, expanding
+  pulse for move/resize arrows, blinking caret for the text cursor, and faster
+  animation while the pointer moves. New Settings → Performance → **Cursor
+  Motion** toggle / `cursor_animation=false` disables animation (static frame).
+  The legacy procedural renderer is retained only in a `#[cfg(test)]` asset
+  generator (`cargo test dump_cursor_sheets -- --ignored`).
+- **Session & appearance extras**:
+  - Auto-lock timeout (off / 1 / 5 / 10 / 15 / 30 minutes) in Settings →
+    Session with idle detection from all input events.
+  - Warm **night light** tint overlay in Settings → Performance, persisted as
+    `night_light`.
+  - Login screen quick-select **user chips** for regular local accounts.
+  - Desktop context menu gained *Change wallpaper* and *Show desktop*.
+  - CLI: `--set autolock=…`, `--set night_light=…`, `--set dnd=…` (see
+    `--help`), updated shortcuts reference.
+
+### Changed
+
+- Window task buttons on the status bar show only app icons (no title text),
+  using the application's own icon (PNG or SVG via `resvg`) with a generic
+  window glyph fallback.
+- App backend failures (no mixer, no backlight, no battery) degrade cleanly to
+  `N/A`/`AC POWER` instead of static placeholders.
+- Xwayland runs with `-ac` so apps dropped to the logged-in user can connect
+  to `:0` after a root logon.
+
+### Fixed
+
+- Window buttons no longer duplicate pinned apps; status-bar task icons map to
+  the launched application via a pending-launch queue and title/command
+  matching.
+- SVG-only system icons now render (previously only PNG themes were indexed).
+- Modifier state (Shift/Ctrl/Alt) is forwarded to the HUD and to Wayland
+  clients, fixing shortcuts like `Alt+Tab`, `Shift+PrintScreen` and shifted
+  keys in applications.
+
+### Performance
+
+- App icons decode/rasterise on a background worker and stream into textures
+  over 32 items per frame instead of blocking the first desktop frame.
+- `MetricsSnapshot` is shared behind an `Arc` (was cloned every frame).
+- Wayland window list is cached once per frame for status bars/tray/switcher.
+- Audio commands use one debounced worker thread instead of spawning a process
+  and thread per slider event.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added

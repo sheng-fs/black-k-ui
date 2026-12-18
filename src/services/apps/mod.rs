@@ -31,6 +31,14 @@ impl AppEntry {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// Basename of the executable, used to match windows to applications.
+    pub fn command_name(&self) -> Option<&str> {
+        self.command
+            .first()
+            .and_then(|arg| Path::new(arg).file_name())
+            .and_then(|name| name.to_str())
+    }
 }
 
 /// Quotes one argv element so the shell reads it back verbatim.
@@ -130,11 +138,16 @@ pub fn spawn_detached(program: &str, args: &[String]) -> std::io::Result<std::pr
     spawn_program(program, args)
 }
 
+/// Runs a shell command line with the desktop session environment and user.
+pub fn spawn_shell(line: &str) -> std::io::Result<std::process::Child> {
+    spawn_program("/bin/sh", &[String::from("-c"), line.to_string()])
+}
+
 /// Drops the child to the logged-in desktop account when the HUD runs as root.
 ///
 /// Registered before [`prepare_child`] so privileges are dropped while the
 /// capability-pruning closure still runs with the right ordering.
-fn apply_child_identity(command: &mut Command) {
+pub(crate) fn apply_child_identity(command: &mut Command) {
     let Some((uid, gid, groups)) = crate::services::auth::child_identity() else {
         return;
     };
@@ -249,13 +262,70 @@ pub fn ensure_session_bus() {
         );
     }
 
-    let Ok(output) = Command::new("dbus-daemon")
-        .args(["--session", "--fork", "--print-address=1"])
-        .output()
-    else {
-        return;
-    };
-    let address = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    // Use a private bus with a world-connectable socket: the HUD runs as root
+    // while desktop apps are dropped to the logged-in user, and both need to
+    // reach the same session bus (notifications, portals, MPRIS, ...).
+    let socket = mask_root.join("bus.sock");
+    let pidfile = mask_root.join("bus.pid");
+    let config = mask_root.join("bus.conf");
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(&mask_root, std::fs::Permissions::from_mode(0o755));
+    if let Some(pid) = std::fs::read_to_string(&pidfile)
+        .ok()
+        .and_then(|pid| pid.trim().parse::<i32>().ok())
+    {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::write(
+        &config,
+        format!(
+            "<!DOCTYPE busconfig PUBLIC \"-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN\" \
+             \"http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd\">\n\
+             <busconfig>\n\
+             <type>session</type>\n\
+             <listen>unix:path={}</listen>\n\
+             <auth>EXTERNAL</auth>\n\
+             <policy context=\"default\">\n\
+             <allow user=\"*\"/>\n\
+             <allow own=\"*\"/>\n\
+             <allow send_destination=\"*\" eavesdrop=\"true\"/>\n\
+             <allow eavesdrop=\"true\"/>\n\
+             <allow receive_sender=\"*\"/>\n\
+             </policy>\n\
+             </busconfig>\n",
+            socket.display()
+        ),
+    );
+    let output = Command::new("dbus-daemon")
+        .args(["--config-file"])
+        .arg(&config)
+        .args(["--fork", "--print-address=1", "--print-pid=1"])
+        .output();
+    let mut address = String::new();
+    if let Ok(output) = &output
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut lines = text.lines();
+        address = lines.next().unwrap_or("").trim().to_string();
+        if let Some(pid) = lines.next().map(str::trim).filter(|pid| !pid.is_empty()) {
+            let _ = std::fs::write(&pidfile, pid);
+        }
+        let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o777));
+    }
+    if address.is_empty() {
+        // Fallback to the stock session bus configuration.
+        let Ok(output) = Command::new("dbus-daemon")
+            .args(["--session", "--fork", "--print-address=1"])
+            .output()
+        else {
+            return;
+        };
+        address = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    }
     if address.is_empty() {
         return;
     }
@@ -835,7 +905,7 @@ fn walk_icons(dir: &Path, depth: usize, best: &mut HashMap<String, (u32, PathBuf
         }
         if path
             .extension()
-            .is_none_or(|ext| !ext.eq_ignore_ascii_case("png"))
+            .is_none_or(|ext| !(ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg")))
         {
             continue;
         }
@@ -857,6 +927,10 @@ fn icon_score(path: &Path) -> u32 {
     let mut size_penalty = 6;
     for component in path.components() {
         let name = component.as_os_str().to_string_lossy();
+        if name == "scalable" {
+            size_penalty = 1;
+            continue;
+        }
         let Some((width, height)) = name.split_once('x') else {
             continue;
         };
@@ -884,8 +958,14 @@ fn icon_score(path: &Path) -> u32 {
     theme_penalty + size_penalty
 }
 
-/// Decodes a PNG icon into straight RGBA8.
+/// Decodes a PNG or SVG icon into straight RGBA8.
 pub fn load_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return load_svg_icon(path);
+    }
     let file = std::fs::File::open(path).ok()?;
     let mut decoder = png::Decoder::new(file);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
@@ -919,6 +999,45 @@ pub fn load_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
         return None;
     }
     Some((width, height, rgba))
+}
+
+/// Rasterises a vector icon to a 64px bitmap; most Linux icon themes ship
+/// SVG-only artwork for stock applications.
+fn load_svg_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    let data = std::fs::read(path).ok()?;
+    let tree = resvg::usvg::Tree::from_data(
+        &data,
+        &resvg::usvg::Options::default(),
+        &resvg::usvg::Resolvers::default(),
+    )
+    .ok()?;
+    let source = tree.size();
+    let longest = source.width().max(source.height());
+    if longest <= 0.0 {
+        return None;
+    }
+    let scale = 64.0 / longest;
+    let width = (source.width() * scale).round().max(1.0) as u32;
+    let height = (source.height() * scale).round().max(1.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // tiny-skia stores premultiplied alpha; egui expects straight RGBA.
+    let mut rgba = pixmap.take();
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u32;
+        if alpha == 0 {
+            pixel[..3].fill(0);
+        } else if alpha < 255 {
+            for channel in &mut pixel[..3] {
+                *channel = ((*channel as u32 * 255 + alpha / 2) / alpha).min(255) as u8;
+            }
+        }
+    }
+    Some((width as usize, height as usize, rgba))
 }
 
 /// Image formats accepted as wallpapers.

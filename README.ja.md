@@ -15,7 +15,7 @@
 [![systemd](https://img.shields.io/badge/Service-systemd-111111?logo=systemd&logoColor=white)](#技術スタック)
 [![Platform](https://img.shields.io/badge/Platform-Linux-informational?logo=linux&logoColor=white)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](#)
 [![Status](https://img.shields.io/badge/Status-active-success)](#)
 
 </div>

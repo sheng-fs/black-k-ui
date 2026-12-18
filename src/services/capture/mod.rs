@@ -56,6 +56,33 @@ pub fn save_png(path: &Path, width: u32, height: u32, pixels: &[u32]) -> Result<
     Ok(())
 }
 
+/// Saves a cropped rectangle of an ARGB frame as PNG.
+#[allow(clippy::too_many_arguments)]
+pub fn save_png_region(
+    path: &Path,
+    width: u32,
+    height: u32,
+    pixels: &[u32],
+    x: u32,
+    y: u32,
+    crop_width: u32,
+    crop_height: u32,
+) -> Result<()> {
+    if width == 0 || height == 0 || pixels.len() < (width as usize) * (height as usize) {
+        bail!("frame smaller than {width}x{height}");
+    }
+    let x = x.min(width.saturating_sub(1));
+    let y = y.min(height.saturating_sub(1));
+    let crop_width = crop_width.min(width - x).max(1);
+    let crop_height = crop_height.min(height - y).max(1);
+    let mut cropped = Vec::with_capacity((crop_width * crop_height) as usize);
+    for row in 0..crop_height {
+        let start = ((y + row) * width + x) as usize;
+        cropped.extend_from_slice(&pixels[start..start + crop_width as usize]);
+    }
+    save_png(path, crop_width, crop_height, &cropped)
+}
+
 /// `~/Pictures/blackk-ui-<stamp>.png`, falling back to the home directory.
 pub fn default_screenshot_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| String::from("/tmp"));

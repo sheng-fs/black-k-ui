@@ -15,7 +15,7 @@
 [![systemd](https://img.shields.io/badge/Service-systemd-111111?logo=systemd&logoColor=white)](#tech-stack)
 [![Platform](https://img.shields.io/badge/Platform-Linux-informational?logo=linux&logoColor=white)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-0.4.0-blue)](#)
 [![Status](https://img.shields.io/badge/Status-active-success)](#)
 
 </div>
@@ -60,17 +60,20 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | :--- | :--- |
 | HUD desktop | System info, files, memory, app launcher, terminal, globe, CPU / process / traffic panels, on-screen keyboard |
 | Dock | Bottom-left shortcut bar: browser, trash and home by default; drag icons to reorder, drag app icons from the start menu or the status bar to add them |
-| Status bars | Top / bottom / left / right, any combination; pinned apps, task buttons, system tray icons, notification bell, clock, power |
-| App search | Tap `Super` (`Win`) to open the start menu; type to filter apps, `Enter` launches the first result. Categories come from the system menu (Kali's 01–17 groups, then XDG categories) |
+| Status bars | Top / bottom / left / right, any combination; workspace switcher, pinned apps, icon-only task buttons, real volume/battery glyphs, notification bell, clock (click for calendar), power |
+| App search & run | Tap `Super` (`Win`) to open the start menu; type to filter apps, `↑`/`↓` select, `Enter` launches. `Alt+F2` or a leading `>` runs a command. Categories come from the system menu (Kali's 01–17 groups, then XDG categories) |
+| Workspaces & windows | 4 virtual desktops (`Super+1..4`, `Super+Shift+1..4` to move), `Alt+Tab` switcher, edge snapping with preview, `Super+Arrows` snap/maximize/restore, double-click titlebar to maximize, `Super+D/M/Q/E` |
+| Tray & OSD | Network interface/IP and rates, real volume/mute (PipeWire/PulseAudio/ALSA), brightness slider (software dimming without a backlight), battery/AC status, running apps; wired/Wi-Fi status glyph; drag or wheel sliders; media keys show an OSD |
+| Notifications | D-Bus `org.freedesktop.Notifications` support (`notify-send`, apps), top-right toast cards, message centre with Do Not Disturb; calendar popup on clock click |
 | Task manager | Click the `CPU // LOAD` panel — launches the system task manager (`xfce4-taskmanager`, `gnome-system-monitor`, …) with a built-in fallback |
 | Wi-Fi | Click the network glyph: scan, pick an SSID, enter the passphrase (`nmcli`), results mirrored into the notification centre |
 | Power menu | Suspend / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |
 | Threat map | Click the globe for a Robinson-projection world map with meteor-style DDoS attacks; falls back to simulated data offline |
 | Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs. Console apps (`Terminal=true`) launched from the menu run in this shell |
 | X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close; rounded corners, shadows and open animation |
-| Capture | Screenshots with `PrintScreen` and ffmpeg recording with `Super+R` (REC badge in the top bar), plus `--screenshot` / `--record` CLI flags |
-| Settings | Up to 240 FPS, window effects on/off, status-bar layout, lock screen, terminal background & external-terminal switch, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), cursor, key effects, sound, UI scale |
-| Login screen | PAM authentication for any system account (root or regular users), editable username + password, `Super+L` to lock; terminals, apps and file browsers run as the signed-in user |
+| Capture | `PrintScreen` full screenshot, `Shift+PrintScreen` interactive region capture, ffmpeg recording with `Super+R` (REC badge in the top bar), plus `--screenshot` / `--record` CLI flags |
+| Settings | Up to 240 FPS, window effects, night light, animated cursor toggle, status-bar layout, lock screen, auto-lock timeout, terminal background & external-terminal switch, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), bitmap cursors (3 styles/sizes), key effects, sound, UI scale |
+| Login screen | PAM authentication for any system account (root or regular users), editable username + password with user quick-select chips, `Super+L`/`Super+A` to lock; terminals, apps and file browsers run as the signed-in user |
 | i18n | UI follows the system locale (`zh*` → Chinese, otherwise English) |
 
 ---
@@ -104,8 +107,8 @@ Requires Rust 1.85+ (edition 2024).
 ### Install from the release tarball
 
 ```bash
-tar xzf blackk-ui-0.3.0-x86_64-unknown-linux-gnu.tar.gz
-cd blackk-ui-0.3.0-x86_64-unknown-linux-gnu
+tar xzf blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz
+cd blackk-ui-0.4.0-x86_64-unknown-linux-gnu
 sudo ./install.sh --user "$USER"
 ```
 
@@ -210,7 +213,7 @@ See also the [usage guide FAQ](docs/USAGE.md#11-常见问题) (Chinese).
 | [Contributing](CONTRIBUTING.md) | Development setup, coding standards, commit convention, translations, PR process |
 | [Code of Conduct](CODE_OF_CONDUCT.md) | Community expectations and enforcement |
 | [Security Policy](SECURITY.md) | Supported versions and private vulnerability reporting |
-| [Changelog](CHANGELOG.md) | Release history (current: **v0.1.0**) |
+| [Changelog](CHANGELOG.md) | Release history (current: **v0.4.0**) |
 
 > The detailed docs are currently written in Chinese.
 
