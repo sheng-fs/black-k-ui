@@ -15,7 +15,7 @@
 [![systemd](https://img.shields.io/badge/Service-systemd-111111?logo=systemd&logoColor=white)](#tech-stack)
 [![Platform](https://img.shields.io/badge/Platform-Linux-informational?logo=linux&logoColor=white)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.5.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-0.5.1-blue)](#)
 [![Status](https://img.shields.io/badge/Status-active-success)](#)
 
 </div>
@@ -110,10 +110,10 @@ Requires Rust 1.85+ (edition 2024).
 ### One-command install from the release tarball (wget + automatic dependencies)
 
 ```bash
-wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.0/blackk-ui-0.5.0-x86_64-unknown-linux-gnu.tar.gz \
+wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
   && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh \
-  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.0-x86_64-unknown-linux-gnu
+  && sudo ./blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh \
+  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.1-x86_64-unknown-linux-gnu
 ```
 
 Or use the hosted installer script, which downloads the tarball with `wget`
@@ -253,7 +253,7 @@ See also the [usage guide FAQ](docs/USAGE.md#11-常见问题) (Chinese).
 | [Contributing](CONTRIBUTING.md) | Development setup, coding standards, commit convention, translations, PR process |
 | [Code of Conduct](CODE_OF_CONDUCT.md) | Community expectations and enforcement |
 | [Security Policy](SECURITY.md) | Supported versions and private vulnerability reporting |
-| [Changelog](CHANGELOG.md) | Release history (current: **v0.5.0**) |
+| [Changelog](CHANGELOG.md) | Release history (current: **v0.5.1**) |
 
 > The detailed docs are currently written in Chinese.
 

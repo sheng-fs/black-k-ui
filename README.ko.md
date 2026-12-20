@@ -6,7 +6,7 @@
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · **한국어** · [Español](README.es.md)
 
-[![Version](https://img.shields.io/badge/version-0.5.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-0.5.1-blue)](#)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-dea584?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![egui](https://img.shields.io/badge/UI-egui-2f8f5b)](https://github.com/emilk/egui)
 [![Renderer](https://img.shields.io/badge/Renderer-CPU%20software-6e6e6e)](#기술-스택)
