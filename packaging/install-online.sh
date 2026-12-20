@@ -42,4 +42,6 @@ if [ -z "$dir" ] || [ ! -f "$dir/install.sh" ]; then
     echo "downloaded archive does not contain install.sh" >&2
     exit 1
 fi
-exec sh "$dir/install.sh" "$@"
+# Run the installer, then remove the downloaded archive/extracted directory
+# through the EXIT trap (exec would replace this shell and skip cleanup).
+sh "$dir/install.sh" "$@"

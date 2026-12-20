@@ -19,8 +19,11 @@ journalctl -u blackk-ui -f         # 查看日志
 ```bash
 wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.0/blackk-ui-0.5.0-x86_64-unknown-linux-gnu.tar.gz \
   && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh
+  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh \
+  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.0-x86_64-unknown-linux-gnu
 ```
+
+安装结束后会自动删除下载的 `blackk-ui.tar.gz` 和解压目录。
 
 也可以使用在线安装脚本（同样只需一条命令，脚本会用 `wget` 下载 tar.gz 并执行安装）：
 

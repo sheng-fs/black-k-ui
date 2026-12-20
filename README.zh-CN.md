@@ -111,7 +111,8 @@ cargo build --release
 ```bash
 wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.0/blackk-ui-0.5.0-x86_64-unknown-linux-gnu.tar.gz \
   && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh
+  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh \
+  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.0-x86_64-unknown-linux-gnu
 ```
 
 也可以使用在线安装脚本（同样一条命令，脚本用 `wget` 下载 tar.gz 后自动执行安装）：

@@ -112,7 +112,8 @@ Requires Rust 1.85+ (edition 2024).
 ```bash
 wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.0/blackk-ui-0.5.0-x86_64-unknown-linux-gnu.tar.gz \
   && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh
+  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh \
+  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.0-x86_64-unknown-linux-gnu
 ```
 
 Or use the hosted installer script, which downloads the tarball with `wget`
