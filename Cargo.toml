@@ -12,9 +12,11 @@ libc = "0.2.191"
 png = "0.17"
 portable-pty = "0.9.0"
 resvg = { version = "0.51.0", default-features = false }
+serde = { version = "1", features = ["derive"] }
 signal-hook = "0.4.6"
 sysinfo = "0.40.5"
 vte = "0.15.0"
+x11rb = { version = "0.13", features = ["shm"] }
 wayland-protocols = { version = "0.31", features = ["server", "staging"] }
 wayland-server = "0.31"
 zbus = { version = "5", features = ["blocking-api"] }

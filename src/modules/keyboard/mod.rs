@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use egui::{Align2, Color32, FontId, Painter, Rect, Stroke, StrokeKind, pos2, vec2};
+use egui::epaint::{Mesh, Vertex};
+use egui::{Align2, Color32, FontId, Painter, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use crate::app::theme::THEME;
 use crate::ui::components::panel::panel;
@@ -114,7 +115,11 @@ pub fn draw_keyboard(
     time: f32,
     effect: KeyEffect,
 ) -> Vec<(String, Rect)> {
-    let inner = panel(painter, rect, "INPUT // KEYBOARD");
+    let inner = panel(
+        painter,
+        rect,
+        crate::app::i18n::tr("输入 // 键盘", "INPUT // KEYBOARD"),
+    );
 
     let rows: [&[(&str, f32)]; 5] = [&ROW_1, &ROW_2, &ROW_3, &ROW_4, &ROW_5];
     let gap = 5.0;
@@ -157,15 +162,20 @@ pub fn draw_keyboard(
                 }
             };
 
-            // Dark key caps with a bright green outline; the cap floods with
-            // accent colour while the key is held.
-            painter.rect_filled(key, 1.0, mix(KEY_FACE, THEME.accent, intensity * 0.95));
-            painter.rect_stroke(
+            // Dark key caps with a bright outline; flat quads avoid the
+            // tessellator turning every key into dozens of feather triangles.
+            let mut cap = Mesh::default();
+            push_quad(
+                &mut cap,
                 key,
-                1.0,
-                Stroke::new(1.0, with_alpha(THEME.accent, 200.0 + intensity * 55.0)),
-                StrokeKind::Inside,
+                with_alpha(THEME.accent, 200.0 + intensity * 55.0),
             );
+            push_quad(
+                &mut cap,
+                key.shrink(1.0),
+                mix(KEY_FACE, THEME.accent, intensity * 0.95),
+            );
+            painter.add(Shape::mesh(cap));
             // Pulse rings expand away from held keys.
             if effect == KeyEffect::Pulse && level > 0.05 {
                 let phase = (time * 1.7).fract();
@@ -205,6 +215,20 @@ pub fn draw_keyboard(
         }
     }
     hits
+}
+
+fn push_quad(mesh: &mut Mesh, rect: Rect, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    for point in [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ] {
+        mesh.vertices.push(Vertex::untextured(point, color));
+    }
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
 fn mix(from: Color32, to: Color32, amount: f32) -> Color32 {

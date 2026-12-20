@@ -34,6 +34,13 @@ impl Renderer {
         }
     }
 
+    pub fn resize(&mut self, width: usize, height: usize) {
+        match self {
+            Renderer::Software(renderer) => renderer.resize(width, height),
+            Renderer::Gpu(renderer) => renderer.resize(width, height),
+        }
+    }
+
     pub fn update_textures(&mut self, delta: &TexturesDelta) {
         match self {
             Renderer::Software(renderer) => renderer.update_textures(delta),

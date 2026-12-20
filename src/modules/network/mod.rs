@@ -1,5 +1,6 @@
 use egui::{Align2, FontId, Painter, Rect, pos2};
 
+use crate::app::i18n::{pick, tr};
 use crate::app::theme::THEME;
 use crate::core::metrics::{MetricsSnapshot, human_rate};
 use crate::services::netmon::Peer;
@@ -7,7 +8,7 @@ use crate::ui::components::graph::line_graph;
 use crate::ui::components::panel::{clamp_text, panel};
 
 pub fn draw_network(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, peers: &[Peer]) {
-    let inner = panel(painter, rect, "NETWORK // TRAFFIC");
+    let inner = panel(painter, rect, tr("网络 // 流量", "NETWORK // TRAFFIC"));
 
     painter.text(
         pos2(inner.min.x, inner.min.y),
@@ -26,7 +27,10 @@ pub fn draw_network(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, pe
     painter.text(
         pos2(inner.max.x, inner.min.y),
         Align2::RIGHT_TOP,
-        format!("{} PEERS", peers.len()),
+        pick(
+            format!("{} 节点", peers.len()),
+            format!("{} PEERS", peers.len()),
+        ),
         FontId::monospace(8.5),
         THEME.muted,
     );
@@ -96,7 +100,7 @@ pub fn draw_network(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, pe
         painter.text(
             pos2(list.min.x, list.min.y),
             Align2::LEFT_TOP,
-            "no remote peers",
+            tr("暂无远程节点", "no remote peers"),
             FontId::monospace(8.0),
             THEME.muted,
         );

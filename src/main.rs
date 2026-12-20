@@ -9,7 +9,7 @@ use egui::{Rect, pos2, vec2};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
 use crate::app::Hud;
-use crate::app::i18n::pick;
+use crate::app::i18n::{pick, tr};
 use crate::app::theme::THEME;
 use crate::services::capture::{self, Recorder};
 use crate::services::display::legacy::KmsDisplay;
@@ -32,7 +32,8 @@ Usage:
   blackk-ui [options]
 
 Run:
-  --card <path>      DRM device, default /dev/dri/card0
+  --card <path>      DRM device, default auto-detects the connected card
+  --mode <WxH>       display mode, e.g. 1920x1080 (default: connector preferred)
   --vt <path>        virtual terminal to take over, default /dev/tty1
   --no-vt            do not switch to KD_GRAPHICS (debugging)
   --seconds <n>      exit after n seconds (smoke test)
@@ -48,12 +49,21 @@ Capture:
 
 Configuration:
   --print-settings   print the settings file path and contents
+  --icons            list customisable component icon slots and current overrides
   --set key=value    update one or more settings and exit
                      keys: fps_cap idle_fps sound sound_pack terminal_bg
                            terminal_alpha terminal_external wallpaper
-                           window_effects cursor_animation night_light dnd
+                           window_effects cursor_animation dnd
                            auto_lock lock_on_start keyboard ui_scale accent
-                           dock pinned
+                           pointer_speed touchpad_scroll touchpad_natural
+                           touchpad_tap dock pinned
+  --set icon.<slot>=<path>
+                     replace a component icon (PNG/SVG/JPG/WEBP/BMP/GIF);
+                     empty path restores the built-in glyph, e.g.
+                     blackk-ui --set icon.gear=icons/gear.svg
+                     slots: logo brand show_desktop wifi volume volume_muted
+                            battery battery_charging bell bell_dnd gear power
+                            trash home win_min win_max win_close window
 
 Shortcuts:
   Super              start menu; type >cmd or Alt+F2 to run a command
@@ -89,8 +99,27 @@ fn handle_cli() -> Option<i32> {
         print!("{}", Settings::load().render());
         return Some(0);
     }
+    if has("--icons") {
+        let settings = Settings::load();
+        println!("{}", Settings::path().display());
+        for slot in crate::services::icons::SLOTS {
+            let current = settings
+                .icons
+                .get(slot.key)
+                .map(String::as_str)
+                .unwrap_or("(default)");
+            println!(
+                "icon.{:<16} {:<22} {}",
+                slot.key,
+                current,
+                slot.en.to_lowercase()
+            );
+        }
+        println!("set with: blackk-ui --set icon.<slot>=<path>  (empty path restores default)");
+        return Some(0);
+    }
     if has("--gpu-probe") {
-        let mut card = String::from("/dev/dri/card0");
+        let mut card = detect_drm_card().unwrap_or_else(|| String::from("/dev/dri/card0"));
         let mut rest = args.iter();
         while let Some(arg) = rest.next() {
             if arg == "--card"
@@ -151,6 +180,8 @@ fn handle_cli() -> Option<i32> {
 
 struct Args {
     card: String,
+    card_explicit: bool,
+    mode: Option<(u32, u32)>,
     vt: Option<String>,
     seconds: u64,
     renderer: String,
@@ -161,9 +192,47 @@ struct Args {
     no_login: bool,
 }
 
+/// Finds the first `/dev/dri/cardN` with a connected DRM connector. Hybrid
+/// laptops often expose two cards, and card0 is not always the one driving
+/// the internal panel.
+fn detect_drm_card() -> Option<String> {
+    let mut cards: Vec<(u32, String)> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(number) = name
+                .strip_prefix("card")
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            cards.push((number, entry.path().to_string_lossy().into_owned()));
+        }
+    }
+    cards.sort_by_key(|(number, _)| *number);
+    for (number, path) in &cards {
+        let prefix = format!("card{number}-");
+        let Ok(statuses) = std::fs::read_dir("/sys/class/drm") else {
+            continue;
+        };
+        let connected = statuses.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix)
+                && std::fs::read_to_string(entry.path().join("status"))
+                    .is_ok_and(|status| status.trim() == "connected")
+        });
+        if connected {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
 fn parse_args() -> Args {
     let mut args = Args {
         card: "/dev/dri/card0".to_string(),
+        card_explicit: false,
+        mode: None,
         vt: Some("/dev/tty1".to_string()),
         seconds: 0,
         renderer: String::from("auto"),
@@ -179,6 +248,18 @@ fn parse_args() -> Args {
             "--card" => {
                 if let Some(value) = it.next() {
                     args.card = value;
+                    args.card_explicit = true;
+                }
+            }
+            "--mode" => {
+                if let Some(value) = it.next() {
+                    let parsed = value
+                        .split_once(['x', 'X'])
+                        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                    match parsed {
+                        Some(mode) => args.mode = Some(mode),
+                        None => eprintln!("--mode expects WxH, e.g. 1920x1080"),
+                    }
                 }
             }
             "--vt" => args.vt = it.next(),
@@ -271,7 +352,17 @@ fn main() -> Result<()> {
     if let Some(code) = handle_cli() {
         std::process::exit(code);
     }
-    let args = parse_args();
+    let mut args = parse_args();
+    if !args.card_explicit
+        && let Some(detected) = detect_drm_card()
+    {
+        args.card = detected;
+    }
+    let missing = crate::services::apps::missing_runtime_tools();
+    if !missing.is_empty() {
+        eprintln!("[preflight] missing runtime tools: {}", missing.join(", "));
+    }
+    println!("[kms] using DRM device {}", args.card);
 
     // Silence the kernel console before driving KMS; restored by Drop.
     let vt_guard = match &args.vt {
@@ -308,28 +399,28 @@ fn main() -> Result<()> {
 
     let mut display = match &logind {
         Some(session) => match session.take_card(&args.card) {
-            Ok((fd, false)) => Some(KmsDisplay::from_fd(fd)?),
+            Ok((fd, false)) => Some(KmsDisplay::from_fd(fd, args.mode)?),
             Ok((_fd, true)) => {
                 println!("[logind] DRM device paused, waiting for ResumeDevice");
                 None
             }
             Err(err) => {
                 eprintln!("[logind] TakeDevice failed: {err:#}; falling back to direct KMS");
-                Some(KmsDisplay::open(&args.card)?)
+                Some(KmsDisplay::open(&args.card, args.mode)?)
             }
         },
-        None => Some(KmsDisplay::open(&args.card)?),
+        None => Some(KmsDisplay::open(&args.card, args.mode)?),
     };
     if display.is_none() {
         display = wait_for_resume(&session_rx, Duration::from_secs(10))
-            .map(KmsDisplay::from_fd)
+            .map(|fd| KmsDisplay::from_fd(fd, args.mode))
             .transpose()?;
         if display.is_none() {
             eprintln!("[logind] no ResumeDevice; falling back to direct KMS");
-            display = Some(KmsDisplay::open(&args.card)?);
+            display = Some(KmsDisplay::open(&args.card, args.mode)?);
         }
     }
-    let (width, height, pitch, connector_name) = {
+    let (mut width, mut height, pitch, connector_name) = {
         let disp = display
             .as_ref()
             .ok_or_else(|| anyhow!("DRM device unavailable"))?;
@@ -379,6 +470,8 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let mut next_frame = Instant::now();
     let mut hud = Hud::new(args.no_login);
+    let mut mirror = crate::services::mirror::Mirror::start(width as u16, height as u16);
+    let mut next_mode_poll = Instant::now() + Duration::from_millis(400);
     let vt_controller = VtController::new().ok();
     let my_vt = args
         .vt
@@ -404,7 +497,7 @@ fn main() -> Result<()> {
                     }
                     hud.set_input_grabbed(false);
                 }
-                SessionEvent::Resume(fd) => match KmsDisplay::from_fd(fd) {
+                SessionEvent::Resume(fd) => match KmsDisplay::from_fd(fd, args.mode) {
                     Ok(restored) => {
                         println!("[logind] DRM device resumed");
                         display = Some(restored);
@@ -473,6 +566,47 @@ fn main() -> Result<()> {
             continue;
         };
 
+        // Remote viewers (QEMU VNC) forward window resizes to the display
+        // connector; follow the new preferred mode without restarting.
+        if Instant::now() >= next_mode_poll {
+            next_mode_poll = Instant::now() + Duration::from_millis(400);
+            if let Some((new_width, new_height)) = disp.poll_mode() {
+                width = new_width;
+                height = new_height;
+                renderer.resize(width as usize, height as usize);
+                if let Some(rec) = recorder.take() {
+                    let frames = rec.frames();
+                    match rec.stop() {
+                        Ok(path) => hud.notify(
+                            tr("录制", "RECORDING"),
+                            &pick(
+                                format!(
+                                    "分辨率已变化，录制已结束 → {}（{frames} 帧）",
+                                    path.display()
+                                ),
+                                format!(
+                                    "Resolution changed, recording finished → {} ({frames} frames)",
+                                    path.display()
+                                ),
+                            ),
+                            THEME.accent,
+                        ),
+                        Err(err) => hud.notify(
+                            tr("录制", "RECORDING"),
+                            &pick(
+                                format!("分辨率已变化，录制结束失败: {err:#}"),
+                                format!("Resolution changed, stopping recording failed: {err:#}"),
+                            ),
+                            THEME.danger,
+                        ),
+                    }
+                    hud.set_recording(false);
+                }
+                mirror = crate::services::mirror::Mirror::start(width as u16, height as u16);
+                println!("[kms] display resized to {width}x{height}");
+            }
+        }
+
         let time = start.elapsed().as_secs_f32();
         // Interface scaling: layout uses logical points, the renderer outputs
         // physical pixels, so high-resolution panels keep a readable density.
@@ -501,6 +635,9 @@ fn main() -> Result<()> {
         if let Some(rec) = recorder.as_mut() {
             rec.push(frame);
         }
+        if let Some(mirror) = mirror.as_mut() {
+            mirror.push(frame);
+        }
         let presented = disp.present_argb(frame);
 
         if let Err(err) = presented {
@@ -524,7 +661,7 @@ fn main() -> Result<()> {
                     Ok(path) => {
                         hud.set_recording(false);
                         hud.notify(
-                            "CAPTURE",
+                            tr("录制", "RECORDING"),
                             &pick(
                                 format!("录制完成 → {}（{frames} 帧）", path.display()),
                                 format!("Recorded → {} ({frames} frames)", path.display()),
@@ -534,7 +671,14 @@ fn main() -> Result<()> {
                     }
                     Err(err) => {
                         hud.set_recording(false);
-                        hud.notify("CAPTURE", &format!("录制失败: {err:#}"), THEME.danger);
+                        hud.notify(
+                            tr("录制", "RECORDING"),
+                            &pick(
+                                format!("录制失败: {err:#}"),
+                                format!("Recording failed: {err:#}"),
+                            ),
+                            THEME.danger,
+                        );
                     }
                 }
             } else {
@@ -544,7 +688,7 @@ fn main() -> Result<()> {
                         recorder = Some(rec);
                         hud.set_recording(true);
                         hud.notify(
-                            "CAPTURE",
+                            tr("录制", "RECORDING"),
                             &pick(
                                 format!("开始录制 → {}", path.display()),
                                 format!("Recording → {}", path.display()),
@@ -553,7 +697,14 @@ fn main() -> Result<()> {
                         );
                     }
                     Err(err) => {
-                        hud.notify("CAPTURE", &format!("无法录制: {err:#}"), THEME.danger);
+                        hud.notify(
+                            tr("录制", "RECORDING"),
+                            &pick(
+                                format!("无法录制: {err:#}"),
+                                format!("Cannot record: {err:#}"),
+                            ),
+                            THEME.danger,
+                        );
                     }
                 }
             }
@@ -564,7 +715,7 @@ fn main() -> Result<()> {
                 Ok(()) => {
                     hand_over(&path);
                     hud.notify(
-                        "CAPTURE",
+                        tr("截图", "SCREENSHOT"),
                         &pick(
                             format!("截图已保存 → {}", path.display()),
                             format!("Screenshot saved → {}", path.display()),
@@ -572,7 +723,14 @@ fn main() -> Result<()> {
                         THEME.accent,
                     );
                 }
-                Err(err) => hud.notify("CAPTURE", &format!("截图失败: {err:#}"), THEME.danger),
+                Err(err) => hud.notify(
+                    tr("截图", "SCREENSHOT"),
+                    &pick(
+                        format!("截图失败: {err:#}"),
+                        format!("Screenshot failed: {err:#}"),
+                    ),
+                    THEME.danger,
+                ),
             }
         }
         if let Some((x, y, region_width, region_height)) = hud.take_screenshot_region() {
@@ -590,7 +748,7 @@ fn main() -> Result<()> {
                 Ok(()) => {
                     hand_over(&path);
                     hud.notify(
-                        "CAPTURE",
+                        tr("截图", "SCREENSHOT"),
                         &pick(
                             format!(
                                 "截图已保存 → {}（{}×{}）",
@@ -608,7 +766,14 @@ fn main() -> Result<()> {
                         THEME.accent,
                     );
                 }
-                Err(err) => hud.notify("CAPTURE", &format!("截图失败: {err:#}"), THEME.danger),
+                Err(err) => hud.notify(
+                    tr("截图", "SCREENSHOT"),
+                    &pick(
+                        format!("截图失败: {err:#}"),
+                        format!("Screenshot failed: {err:#}"),
+                    ),
+                    THEME.danger,
+                ),
             }
         }
 
@@ -661,26 +826,34 @@ fn wait_for_resume(rx: &Receiver<SessionEvent>, timeout: Duration) -> Option<Own
     }
 }
 
-/// Loads a system CJK fallback font so Chinese labels render in egui.
+/// Loads system fallback fonts so Chinese, Japanese, Korean, Cyrillic and
+/// other system-language glyphs render in egui instead of showing tofu.
 fn load_cjk_font(ctx: &egui::Context) {
-    const CANDIDATES: [&str; 3] = [
+    const CANDIDATES: [&str; 7] = [
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
     ];
-    let Some(data) = CANDIDATES.iter().find_map(|path| std::fs::read(path).ok()) else {
-        return;
-    };
     let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("cjk".to_string(), egui::FontData::from_owned(data).into());
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+    let mut loaded = false;
+    for (index, path) in CANDIDATES.iter().enumerate() {
+        let Ok(data) = std::fs::read(path) else {
+            continue;
+        };
+        let name = format!("fallback-{index}");
         fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("cjk".to_string());
+            .font_data
+            .insert(name.clone(), egui::FontData::from_owned(data).into());
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push(name.clone());
+        }
+        loaded = true;
     }
-    ctx.set_fonts(fonts);
+    if loaded {
+        ctx.set_fonts(fonts);
+    }
 }

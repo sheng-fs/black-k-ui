@@ -1,8 +1,10 @@
 //! Runtime UI language, taken from the system locale.
 //!
 //! The desktop ships two complete label sets and picks one on startup from
-//! `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` (first non-empty wins). Any
-//! locale beginning with `zh` selects Chinese; everything else uses English.
+//! `LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG` (first non-empty wins,
+//! including the colon-separated fallback list in `LANGUAGE`). Any locale
+//! beginning with `zh` selects Chinese; every other locale — including
+//! unsupported ones — falls back to English so labels remain readable.
 
 use std::sync::OnceLock;
 
@@ -24,6 +26,9 @@ pub fn lang() -> Lang {
             .or_else(|| locale_from_file("/etc/default/locale"))
             .or_else(|| locale_from_file("/etc/locale.conf"))
             .unwrap_or_default()
+            .split(':')
+            .next()
+            .unwrap_or("")
             .to_ascii_lowercase();
         if raw.starts_with("zh") {
             Lang::Zh
@@ -37,10 +42,14 @@ pub fn lang() -> Lang {
 /// start without the login environment, so the locale must be looked up).
 fn locale_from_file(path: &str) -> Option<String> {
     let text = std::fs::read_to_string(path).ok()?;
-    text.lines().find_map(|line| {
-        let value = line.trim().strip_prefix("LANG=")?.trim_matches('"').trim();
-        (!value.is_empty()).then(|| value.to_string())
-    })
+    ["LC_ALL=", "LC_MESSAGES=", "LANG=", "LANGUAGE="]
+        .iter()
+        .find_map(|key| {
+            text.lines().find_map(|line| {
+                let value = line.trim().strip_prefix(key)?.trim_matches('"').trim();
+                (!value.is_empty()).then(|| value.to_string())
+            })
+        })
 }
 
 pub fn zh() -> bool {

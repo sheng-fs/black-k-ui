@@ -3,11 +3,11 @@ pub mod cursor;
 pub mod i18n;
 pub mod theme;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, TextureHandle, pos2,
@@ -38,6 +38,7 @@ use crate::services::settings::{BarEdge, Settings};
 use crate::services::sound::{Sound, SoundKind, SoundPack};
 use crate::services::telemetry::Telemetry;
 use crate::services::threats::ThreatFeed;
+use crate::services::tray::{Tray, TrayItem, TrayMenu};
 use crate::services::wayland::{Wayland, WindowInfo, WindowLayout, WlInput};
 use crate::services::wifi::Wifi;
 use crate::ui::components::graph::line_graph;
@@ -49,7 +50,15 @@ use theme::THEME;
 const KALI_LOGO_W: usize = 40;
 const KALI_LOGO_H: usize = 40;
 const KALI_LOGO: &[u8] = include_bytes!("../assets/kali_logo.rgba");
-const SETTINGS_TABS: [&str; 4] = ["性能", "界面", "会话", "外观"];
+const SETTINGS_TABS: [&str; 6] = ["性能", "界面", "会话", "输入", "外观", "图标"];
+/// Fixed geometry shared by settings cards (label + hint + control).
+const SETTING_ROW_HEIGHT: f32 = 58.0;
+const SETTING_ROW_GAP: f32 = 10.0;
+const SETTING_ROW_STRIDE: f32 = SETTING_ROW_HEIGHT + SETTING_ROW_GAP;
+const SETTINGS_CARD: Color32 = Color32::from_rgb(8, 22, 17);
+const SETTINGS_CARD_HOVER: Color32 = Color32::from_rgb(12, 31, 24);
+/// Loaded textures for user-supplied component icons, keyed by slot name.
+type CustomIcons = HashMap<String, TextureHandle>;
 /// Number of virtual desktops (workspaces) the window manager offers.
 const WORKSPACES: usize = 4;
 const STATUS_BAR_HEIGHT: f32 = 32.0;
@@ -111,8 +120,20 @@ enum SettingAction {
     CursorAnimation(bool),
     /// Auto-lock timeout preset index (0 off, 1..=5 minutes).
     AutoLock(u8),
-    /// Warm night-light overlay.
-    NightLight(bool),
+    /// Pointer speed preset index (0.5x .. 2.0x).
+    PointerSpeed(u8),
+    /// Two-finger touchpad scrolling.
+    TouchpadScroll(bool),
+    /// Invert touchpad scrolling direction.
+    TouchpadNatural(bool),
+    /// Tap-to-click on touchpads.
+    TouchpadTap(bool),
+    /// Pick a custom image for component icon slot `index` in [`icons::SLOTS`].
+    IconPick(u8),
+    /// Remove the custom override for icon slot `index`.
+    IconClear(u8),
+    /// Restore all preferences to their defaults (two-step confirm).
+    ResetDefaults,
     Close,
 }
 
@@ -293,7 +314,6 @@ struct StatusBarHits {
     tasks: Vec<(u64, Rect)>,
     show_desktop: Rect,
     settings: Rect,
-    lock: Rect,
     /// Session power button (shutdown / reboot / lock).
     power: Rect,
     /// WiFi / volume / battery glyph group; `Rect::NOTHING` on vertical bars.
@@ -308,6 +328,8 @@ struct StatusBarHits {
     workspaces: Vec<(usize, Rect)>,
     /// Icons of running tray applications, keyed by window id.
     tray_apps: Vec<(u64, Rect)>,
+    /// Third-party StatusNotifierItem tray icons, keyed by item key.
+    sni_items: Vec<(String, Rect)>,
 }
 
 impl Default for StatusBarHits {
@@ -320,7 +342,6 @@ impl Default for StatusBarHits {
             tasks: Vec::new(),
             show_desktop: Rect::NOTHING,
             settings: Rect::NOTHING,
-            lock: Rect::NOTHING,
             power: Rect::NOTHING,
             tray: Rect::NOTHING,
             wifi: Rect::NOTHING,
@@ -328,6 +349,7 @@ impl Default for StatusBarHits {
             clock: Rect::NOTHING,
             workspaces: Vec::new(),
             tray_apps: Vec::new(),
+            sni_items: Vec::new(),
         }
     }
 }
@@ -477,7 +499,7 @@ struct PickerRow {
     is_dir: bool,
 }
 
-/// Modal wallpaper browser rooted at the home directory.
+/// Modal image browser used for wallpapers and component icons.
 struct WallpaperPicker {
     dir: PathBuf,
     rows: Vec<PickerRow>,
@@ -488,10 +510,12 @@ struct WallpaperPicker {
     list_rect: Rect,
     hits: Vec<(usize, Rect)>,
     close: Rect,
+    /// Set when choosing a component icon instead of a wallpaper.
+    icon_slot: Option<String>,
 }
 
 /// Lists the subdirectories and supported images of `dir`.
-fn read_picker_rows(dir: &Path) -> Vec<PickerRow> {
+fn read_picker_rows(dir: &Path, icon_mode: bool) -> Vec<PickerRow> {
     let mut dirs: Vec<PickerRow> = Vec::new();
     let mut images: Vec<PickerRow> = Vec::new();
     if let Some(parent) = dir.parent() {
@@ -514,11 +538,20 @@ fn read_picker_rows(dir: &Path) -> Vec<PickerRow> {
                     path,
                     is_dir: true,
                 }),
-                Ok(meta) if meta.is_file() && is_wallpaper_image(&path) => images.push(PickerRow {
-                    label: name,
-                    path,
-                    is_dir: false,
-                }),
+                Ok(meta)
+                    if meta.is_file()
+                        && if icon_mode {
+                            crate::services::icons::is_icon_image(&path)
+                        } else {
+                            is_wallpaper_image(&path)
+                        } =>
+                {
+                    images.push(PickerRow {
+                        label: name,
+                        path,
+                        is_dir: false,
+                    });
+                }
                 _ => {}
             }
         }
@@ -538,9 +571,10 @@ fn read_picker_rows(dir: &Path) -> Vec<PickerRow> {
 }
 
 impl WallpaperPicker {
-    fn new(dir: PathBuf) -> Self {
+    fn new(dir: PathBuf, icon_slot: Option<String>) -> Self {
+        let icon_mode = icon_slot.is_some();
         Self {
-            rows: read_picker_rows(&dir),
+            rows: read_picker_rows(&dir, icon_mode),
             dir,
             scroll: 0,
             rows_visible: 8,
@@ -548,11 +582,12 @@ impl WallpaperPicker {
             list_rect: Rect::NOTHING,
             hits: Vec::new(),
             close: Rect::NOTHING,
+            icon_slot,
         }
     }
 
     fn enter(&mut self, dir: PathBuf) {
-        self.rows = read_picker_rows(&dir);
+        self.rows = read_picker_rows(&dir, self.icon_slot.is_some());
         self.dir = dir;
         self.scroll = 0;
     }
@@ -584,6 +619,10 @@ pub struct Hud {
     wayland: Option<Wayland>,
     status_bars: Vec<StatusBarHits>,
     status_logo: Option<TextureHandle>,
+    /// User-supplied component icon textures keyed by slot name.
+    custom_icons: CustomIcons,
+    /// Icon overrides that produced `custom_icons`, so config edits reload them.
+    custom_icon_source: BTreeMap<String, String>,
     apps: Vec<AppEntry>,
     app_icons: Vec<Option<TextureHandle>>,
     app_icons_ready: bool,
@@ -643,6 +682,18 @@ pub struct Hud {
     tray_rect: Rect,
     /// Application rows inside the popup, keyed by window id.
     tray_app_hits: Vec<(u64, Rect)>,
+    /// Third-party StatusNotifierItem host and cached render state.
+    tray_service: Tray,
+    tray_items: Vec<TrayItem>,
+    tray_icon_textures: HashMap<String, (u64, Option<TextureHandle>)>,
+    tray_menu_open: bool,
+    tray_menu_owner: Option<String>,
+    tray_menu_anchor: Rect,
+    tray_menu_rect: Rect,
+    tray_menu: Option<TrayMenu>,
+    tray_menu_hits: Vec<(i32, Rect)>,
+    /// Third-party tray rows inside the system tray popup.
+    tray_item_hits: Vec<(String, Rect)>,
     /// Globe panel bounds; clicking it opens the global threat map.
     globe_rect: Rect,
     /// CPU panel bounds; clicking it opens the task manager.
@@ -699,9 +750,12 @@ pub struct Hud {
     tray_volume_slider: Rect,
     tray_brightness_slider: Rect,
     tray_mute: Rect,
+    tray_sink: Rect,
     tray_drag: Option<SliderKind>,
     tray_drag_value: Option<u8>,
     pointer_down: bool,
+    /// True while dragging a mouse selection inside the built-in terminal.
+    terminal_selecting: bool,
     /// True while a slide-in hint is armed after a system event.
     low_battery_warned: bool,
     /// Last input timestamp for the idle auto-lock timer.
@@ -728,6 +782,10 @@ pub struct Hud {
     tasks_rect: Rect,
     wl_textures: HashMap<u64, (u64, f32, TextureHandle)>,
     wl_focus: Option<u64>,
+    /// Last time a Wayland window delivered a new frame.
+    wl_frame_at: f32,
+    /// Last time the built-in terminal received output.
+    term_frame_at: f32,
     wl_mods: u32,
     wl_rects: Vec<(u64, Rect)>,
     wl_layout: Vec<(u64, f32, f32, f32, f32)>,
@@ -742,6 +800,11 @@ pub struct Hud {
     settings: Settings,
     settings_open: bool,
     settings_tab: usize,
+    /// Set after the first click on "restore defaults" until confirmed.
+    settings_reset_armed: bool,
+    /// Last observed mtime of settings.conf for live icon reloads.
+    settings_mtime: Option<SystemTime>,
+    settings_poll_at: f32,
     settings_rect: Rect,
     settings_hits: Vec<(SettingAction, Rect)>,
     /// Scroll offset (in rows) and visible row count of the pinned-app grid.
@@ -847,6 +910,8 @@ impl Hud {
             wayland,
             status_bars: Vec::new(),
             status_logo: None,
+            custom_icons: HashMap::new(),
+            custom_icon_source: BTreeMap::new(),
             apps,
             app_icons,
             app_icons_ready: false,
@@ -890,6 +955,16 @@ impl Hud {
             tray_anchor: Rect::NOTHING,
             tray_rect: Rect::NOTHING,
             tray_app_hits: Vec::new(),
+            tray_service: Tray::start(),
+            tray_items: Vec::new(),
+            tray_icon_textures: HashMap::new(),
+            tray_menu_open: false,
+            tray_menu_owner: None,
+            tray_menu_anchor: Rect::NOTHING,
+            tray_menu_rect: Rect::NOTHING,
+            tray_menu: None,
+            tray_menu_hits: Vec::new(),
+            tray_item_hits: Vec::new(),
             globe_rect: Rect::NOTHING,
             cpu_rect: Rect::NOTHING,
             map_open: false,
@@ -936,9 +1011,11 @@ impl Hud {
             tray_volume_slider: Rect::NOTHING,
             tray_brightness_slider: Rect::NOTHING,
             tray_mute: Rect::NOTHING,
+            tray_sink: Rect::NOTHING,
             tray_drag: None,
             tray_drag_value: None,
             pointer_down: false,
+            terminal_selecting: false,
             low_battery_warned: false,
             last_activity: 0.0,
             calendar_open: false,
@@ -963,6 +1040,8 @@ impl Hud {
             tasks_rect: Rect::NOTHING,
             wl_textures: HashMap::new(),
             wl_focus: None,
+            wl_frame_at: 0.0,
+            term_frame_at: 0.0,
             wl_mods: 0,
             wl_rects: Vec::new(),
             wl_layout: Vec::new(),
@@ -978,6 +1057,11 @@ impl Hud {
             settings,
             settings_open: false,
             settings_tab: 0,
+            settings_reset_armed: false,
+            settings_mtime: std::fs::metadata(Settings::path())
+                .and_then(|meta| meta.modified())
+                .ok(),
+            settings_poll_at: 0.0,
             settings_rect: Rect::NOTHING,
             settings_hits: Vec::new(),
             pin_scroll: 0,
@@ -1007,8 +1091,86 @@ impl Hud {
             screenshot_requested: false,
             anim_at: 0.0,
         };
+        hud.sync_input_config();
         hud.refresh_wallpapers();
+        if !require_login {
+            crate::services::apps::run_autostart();
+        }
         hud
+    }
+
+    /// Reloads icon overrides when settings.conf is edited externally (e.g. CLI).
+    fn poll_external_icons(&mut self, time: f32) {
+        if time - self.settings_poll_at < 1.0 {
+            return;
+        }
+        self.settings_poll_at = time;
+        let Ok(modified) = std::fs::metadata(Settings::path()).and_then(|meta| meta.modified())
+        else {
+            return;
+        };
+        if self.settings_mtime == Some(modified) {
+            return;
+        }
+        self.settings_mtime = Some(modified);
+        let fresh = Settings::load();
+        if fresh.icons != self.settings.icons {
+            self.settings.icons = fresh.icons;
+            self.notify(
+                tr("图标", "ICONS"),
+                tr("已应用外部图标配置", "External icon configuration applied"),
+                THEME.accent,
+            );
+        }
+    }
+
+    /// Loads textures for every configured component icon override.
+    fn refresh_custom_icons(&mut self, ctx: &egui::Context) {
+        if self.custom_icon_source == self.settings.icons {
+            return;
+        }
+        self.custom_icons.clear();
+        for (slot, raw) in &self.settings.icons {
+            let path = crate::services::icons::resolve(raw);
+            let Some((width, height, pixels)) = crate::services::apps::load_component_icon(&path)
+            else {
+                eprintln!("[icons] cannot load icon.{slot} from {}", path.display());
+                continue;
+            };
+            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
+            let texture = ctx.load_texture(
+                format!("custom-icon-{slot}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            self.custom_icons.insert(slot.clone(), texture);
+        }
+        self.custom_icon_source = self.settings.icons.clone();
+    }
+
+    /// Validates and applies a picked component icon, then persists settings.
+    fn apply_icon(&mut self, slot: &str, path: PathBuf) {
+        let Some(info) = crate::services::icons::slot(slot) else {
+            return;
+        };
+        if crate::services::apps::load_component_icon(&path).is_none() {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.notify(tr("无法读取图标", "CANNOT READ ICON"), &name, THEME.danger);
+            return;
+        }
+        let label = crate::services::icons::label(info);
+        self.settings
+            .icons
+            .insert(slot.to_string(), path.to_string_lossy().into_owned());
+        self.settings.save();
+        self.settings_mtime = std::fs::metadata(Settings::path())
+            .and_then(|meta| meta.modified())
+            .ok();
+        self.wallpaper_picker = None;
+        self.notify(tr("图标已应用", "ICON APPLIED"), label, THEME.accent);
     }
 
     /// Lists up to six images from the usual picture folders.
@@ -1094,11 +1256,14 @@ impl Hud {
             self.wallpaper_thumbs.clear();
         }
         self.thumb_budget -= 1;
-        let texture = load_thumbnail(path, 160, 100).map(|(width, height, pixels)| {
-            let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
-            let handle = ctx.load_texture("wallpaper-thumb", image, egui::TextureOptions::LINEAR);
-            (handle, vec2(width as f32, height as f32))
-        });
+        let texture = load_thumbnail(path, 160, 100)
+            .or_else(|| crate::services::apps::load_component_icon(path))
+            .map(|(width, height, pixels)| {
+                let image = egui::ColorImage::from_rgba_unmultiplied([width, height], &pixels);
+                let handle =
+                    ctx.load_texture("wallpaper-thumb", image, egui::TextureOptions::LINEAR);
+                (handle, vec2(width as f32, height as f32))
+            });
         let result = texture.as_ref().map(|(tex, size)| (tex.id(), *size));
         self.wallpaper_thumbs.insert(path.to_path_buf(), texture);
         result
@@ -1240,7 +1405,10 @@ impl Hud {
                         self.start_selected = 0;
                         continue;
                     }
-                    if !wl_active && let Some(terminal) = self.terminal.as_mut() {
+                    if !wl_active
+                        && let Some(terminal) = self.terminal.as_mut()
+                        && !(self.mod_ctrl && self.mod_shift)
+                    {
                         terminal.write(&bytes);
                     }
                 }
@@ -1464,6 +1632,10 @@ impl Hud {
                         self.power_confirm = None;
                         continue;
                     }
+                    if self.tray_menu_open && pressed && code == 1 {
+                        self.close_tray_menu();
+                        continue;
+                    }
                     if self.tray_open && pressed && code == 1 {
                         self.tray_open = false;
                         continue;
@@ -1498,11 +1670,36 @@ impl Hud {
                                         self.launch_app(index);
                                     }
                                     self.start_open = false;
+                                    self.start_query.clear();
                                 }
                                 _ => {}
                             }
                         }
                         continue;
+                    }
+                    if !wl_active && self.mod_ctrl && self.mod_shift && pressed {
+                        match code {
+                            46 => {
+                                if let Some(text) = self
+                                    .terminal
+                                    .as_ref()
+                                    .and_then(|term| term.selection_text())
+                                {
+                                    let _ = crate::services::clipboard::write_text(&text);
+                                }
+                                continue;
+                            }
+                            47 => {
+                                if let Some(text) = crate::services::clipboard::read_text()
+                                    && let Some(terminal) = self.terminal.as_mut()
+                                {
+                                    terminal.clear_selection();
+                                    terminal.write(text.as_bytes());
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     if pressed {
                         self.pressed.insert(code);
@@ -1520,13 +1717,20 @@ impl Hud {
                 InputEvent::Pointer { dx, dy } => {
                     if let Some(cursor) = self.cursor.as_mut() {
                         let (width, height) = self.screen_size;
-                        cursor.x = (cursor.x + dx as f32).clamp(0.0, width);
-                        cursor.y = (cursor.y + dy as f32).clamp(0.0, height);
+                        let speed = self.settings.pointer_speed.clamp(0.4, 2.5);
+                        cursor.x = (cursor.x + dx as f32 * speed).clamp(0.0, width);
+                        cursor.y = (cursor.y + dy as f32 * speed).clamp(0.0, height);
                     }
                     if dx != 0 || dy != 0 {
                         self.cursor_moving_until = time + 0.16;
                     }
                     self.pointer_moved(time);
+                    if self.terminal_selecting
+                        && let (Some(terminal), Some(cursor)) =
+                            (self.terminal.as_mut(), self.cursor)
+                    {
+                        terminal.update_selection(cursor);
+                    }
                     if wl_active
                         && let (Some(wayland), Some(cursor)) = (self.wayland.as_ref(), self.cursor)
                     {
@@ -1547,6 +1751,12 @@ impl Hud {
                     }
                     self.cursor = Some(next);
                     self.pointer_moved(time);
+                    if self.terminal_selecting
+                        && let (Some(terminal), Some(cursor)) =
+                            (self.terminal.as_mut(), self.cursor)
+                    {
+                        terminal.update_selection(cursor);
+                    }
                     if wl_active
                         && let (Some(wayland), Some(cursor)) = (self.wayland.as_ref(), self.cursor)
                     {
@@ -1603,6 +1813,23 @@ impl Hud {
                         if self.map_open || self.power_open || self.switcher.is_some() {
                             continue;
                         }
+                        if pressed && self.tray_menu_open {
+                            self.close_tray_menu();
+                            continue;
+                        }
+                        if pressed
+                            && let Some(cursor) = self.cursor
+                            && let Some((key, rect)) = self
+                                .status_bars
+                                .iter()
+                                .flat_map(|bar| bar.sni_items.iter())
+                                .find(|(_, rect)| rect.contains(cursor))
+                                .cloned()
+                        {
+                            self.open_tray_context(&key, rect);
+                            self.ui_capture = true;
+                            continue;
+                        }
                         if pressed
                             && let Some(cursor) = self.cursor
                             && !self.status_bars.iter().any(|bar| bar.rect.contains(cursor))
@@ -1631,6 +1858,15 @@ impl Hud {
                     let Some(cursor) = self.cursor else {
                         continue;
                     };
+                    if !pressed && self.terminal_selecting {
+                        if let Some(terminal) = self.terminal.as_mut() {
+                            terminal.end_selection();
+                        }
+                        self.terminal_selecting = false;
+                        self.ui_capture = false;
+                        self.pointer_down = false;
+                        continue;
+                    }
                     if pressed {
                         if self.handle_hud_click(cursor) {
                             self.ui_capture = true;
@@ -1874,8 +2110,10 @@ impl Hud {
                 wayland.submit(WlInput::Modifiers { mask });
             }
         }
-        if let Some(terminal) = self.terminal.as_mut() {
-            terminal.poll();
+        if let Some(terminal) = self.terminal.as_mut()
+            && terminal.poll()
+        {
+            self.term_frame_at = time;
         }
         if let Some(focus) = self.wl_focus
             && self.recent_windows.front().copied() != Some(focus)
@@ -1888,6 +2126,8 @@ impl Hud {
         let painter = ui.painter();
         let ctx = ui.ctx().clone();
         self.cursor_atlas.ensure(&ctx);
+        self.poll_external_icons(time);
+        self.refresh_custom_icons(&ctx);
         let w = width as f32;
         let h = height as f32;
         self.screen_size = (w, h);
@@ -1913,6 +2153,7 @@ impl Hud {
         }
         let metrics = Arc::clone(&self.metrics);
         self.ensure_app_icons(&ctx);
+        self.ensure_tray_icons(&ctx);
         self.ensure_wallpaper(&ctx);
         self.thumb_budget = 3;
 
@@ -1940,7 +2181,7 @@ impl Hud {
             self.fps,
             self.active_workspace,
             self.settings.dnd,
-            self.settings.night_light,
+            &self.custom_icons,
         );
         if self.recording {
             draw_recording_badge(
@@ -2074,7 +2315,7 @@ impl Hud {
             painter.text(
                 center.center(),
                 Align2::CENTER_CENTER,
-                "SHELL // PTY UNAVAILABLE",
+                tr("终端 // 伪终端不可用", "SHELL // PTY UNAVAILABLE"),
                 FontId::monospace(12.0),
                 THEME.danger,
             );
@@ -2187,6 +2428,7 @@ impl Hud {
                     slot.rect,
                     &metrics,
                     self.status_logo.as_ref(),
+                    &self.custom_icons,
                     &self.apps,
                     &self.app_icons,
                     &pinned,
@@ -2201,12 +2443,15 @@ impl Hud {
                     &net,
                     self.settings.dnd,
                     self.active_workspace,
+                    &self.tray_items,
+                    &self.tray_icon_textures,
                 )
             } else {
                 draw_statusbar_v(
                     painter,
                     slot.rect,
                     self.status_logo.as_ref(),
+                    &self.custom_icons,
                     &self.apps,
                     &self.app_icons,
                     &pinned,
@@ -2236,6 +2481,7 @@ impl Hud {
         self.draw_settings(painter, w, h);
         self.draw_wallpaper_picker(painter, w, h);
         self.draw_tray(painter, window_area, &audio_state, &power_state, &net);
+        self.draw_tray_menu(painter, window_area);
         self.draw_wifi_panel(painter, window_area, time);
         self.draw_notif_panel(painter, window_area);
         self.draw_calendar(painter, window_area);
@@ -2257,13 +2503,6 @@ impl Hud {
         self.draw_region_select(painter, window_area);
         self.draw_osd(painter, window_area, time);
         self.draw_toasts(painter, w, time);
-        if self.settings.night_light {
-            painter.rect_filled(
-                window_area,
-                0.0,
-                Color32::from_rgba_unmultiplied(255, 138, 46, 18),
-            );
-        }
         // Machines without a hardware backlight emulate brightness by dimming
         // the whole compositor output.
         if power_state.software
@@ -2350,6 +2589,198 @@ impl Hud {
                 }
             })
             .ok();
+    }
+
+    /// Polls StatusNotifierItem icons and uploads changed bitmaps as textures.
+    fn ensure_tray_icons(&mut self, ctx: &egui::Context) {
+        self.tray_items = self.tray_service.snapshot();
+        let mut seen = HashSet::new();
+        for item in &self.tray_items {
+            seen.insert(item.key.clone());
+            let reload = self
+                .tray_icon_textures
+                .get(&item.key)
+                .is_none_or(|(serial, _)| *serial != item.icon_serial);
+            if reload {
+                let texture = item.icon.as_ref().map(|icon| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [icon.width, icon.height],
+                        &icon.rgba,
+                    );
+                    ctx.load_texture(
+                        format!("tray-icon-{}", item.key),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                self.tray_icon_textures
+                    .insert(item.key.clone(), (item.icon_serial, texture));
+            }
+        }
+        self.tray_icon_textures.retain(|key, _| seen.contains(key));
+    }
+
+    /// Opens a third-party tray item's menu, or activates it when it has none.
+    fn open_tray_item(&mut self, key: &str, rect: Rect) {
+        let Some(item) = self.tray_items.iter().find(|item| item.key == key).cloned() else {
+            return;
+        };
+        let x = rect.center().x as i32;
+        let y = rect.center().y as i32;
+        self.start_open = false;
+        self.tray_open = false;
+        self.power_open = false;
+        self.power_confirm = None;
+        self.wifi_open = false;
+        self.notif_open = false;
+        self.calendar_open = false;
+        if item.menu_path.is_some() && (item.item_is_menu || !item.has_activate) {
+            self.show_tray_menu(&item.key, rect, x, y);
+        } else {
+            self.tray_service.activate(&item.key, x, y);
+            self.close_tray_menu();
+        }
+    }
+
+    /// Right-click action for a third-party tray item.
+    fn open_tray_context(&mut self, key: &str, rect: Rect) {
+        let Some(item) = self.tray_items.iter().find(|item| item.key == key).cloned() else {
+            return;
+        };
+        let x = rect.center().x as i32;
+        let y = rect.center().y as i32;
+        self.start_open = false;
+        self.tray_open = false;
+        self.power_open = false;
+        self.power_confirm = None;
+        self.wifi_open = false;
+        self.notif_open = false;
+        self.calendar_open = false;
+        if item.menu_path.is_some() {
+            self.show_tray_menu(&item.key, rect, x, y);
+        } else {
+            self.tray_service.context_menu(&item.key, x, y);
+            self.close_tray_menu();
+        }
+    }
+
+    fn show_tray_menu(&mut self, key: &str, anchor: Rect, _x: i32, _y: i32) {
+        self.tray_service.clear_menu();
+        self.tray_service.open_menu(key);
+        self.tray_menu_owner = Some(key.to_string());
+        self.tray_menu_anchor = anchor;
+        self.tray_menu = None;
+        self.tray_menu_hits.clear();
+        self.tray_menu_open = true;
+    }
+
+    fn close_tray_menu(&mut self) {
+        if self.tray_menu_open {
+            self.tray_service.clear_menu();
+        }
+        self.tray_menu_open = false;
+        self.tray_menu_owner = None;
+        self.tray_menu = None;
+        self.tray_menu_rect = Rect::NOTHING;
+        self.tray_menu_hits.clear();
+    }
+
+    /// Floating popup for a DBusMenu exported by a tray item.
+    fn draw_tray_menu(&mut self, painter: &Painter, screen: Rect) {
+        self.tray_menu_hits.clear();
+        if !self.tray_menu_open {
+            self.tray_menu_rect = Rect::NOTHING;
+            return;
+        }
+        if let Some(owner) = self.tray_menu_owner.clone()
+            && let Some(menu) = self.tray_service.menu()
+            && menu.owner == owner
+        {
+            self.tray_menu = Some(menu);
+        }
+        let cursor = self.cursor;
+        let entries = self
+            .tray_menu
+            .as_ref()
+            .map(|menu| menu.entries.clone())
+            .unwrap_or_default();
+        let title = self
+            .tray_menu
+            .as_ref()
+            .and_then(|menu| {
+                self.tray_items
+                    .iter()
+                    .find(|item| item.key == menu.owner)
+                    .map(|item| item.title.clone())
+            })
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| tr("托盘菜单", "TRAY MENU").to_string());
+        let row_height = 22.0;
+        let rows = entries.len().max(1);
+        let max_label = entries
+            .iter()
+            .map(|entry| entry.label.chars().count() + entry.depth * 2)
+            .max()
+            .unwrap_or(10);
+        let width = (max_label as f32 * 7.2 + 44.0).clamp(176.0, 300.0);
+        let height = 42.0 + rows as f32 * row_height + 12.0;
+        let rect = popup_rect(self.tray_menu_anchor, screen, width, height);
+        self.tray_menu_rect = rect;
+        painter.rect_filled(
+            rect.translate(vec2(4.0, 5.0)),
+            6.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+        );
+        let inner = panel(painter, rect, &title);
+        let left = inner.min.x;
+        let right = inner.max.x;
+        let mut y = inner.min.y;
+        if entries.is_empty() {
+            painter.text(
+                pos2(left, y),
+                Align2::LEFT_TOP,
+                tr("菜单加载中…", "LOADING MENU…"),
+                FontId::monospace(9.0),
+                THEME.muted,
+            );
+            return;
+        }
+        let mut hits = Vec::new();
+        for entry in &entries {
+            let row = Rect::from_min_size(pos2(left, y), vec2(right - left, row_height));
+            if entry.separator {
+                painter.line_segment(
+                    [
+                        pos2(left + 4.0, row.center().y),
+                        pos2(right - 4.0, row.center().y),
+                    ],
+                    Stroke::new(1.0, THEME.line),
+                );
+                y += row_height * 0.6;
+                continue;
+            }
+            let hovered = entry.enabled && cursor.is_some_and(|cursor| row.contains(cursor));
+            if hovered {
+                painter.rect_filled(row, 2.0, THEME.panel_alt);
+            }
+            let indent = entry.depth as f32 * 10.0;
+            painter.text(
+                pos2(row.min.x + 8.0 + indent, row.center().y),
+                Align2::LEFT_CENTER,
+                clamp_text(&entry.label, 32),
+                FontId::monospace(9.5),
+                if !entry.enabled {
+                    THEME.muted
+                } else if hovered {
+                    THEME.accent
+                } else {
+                    THEME.text
+                },
+            );
+            hits.push((entry.id, row));
+            y += row_height;
+        }
+        self.tray_menu_hits = hits;
     }
 
     /// Window chrome hit-testing. `Some(true)` means the HUD consumed the
@@ -2514,6 +2945,28 @@ impl Hud {
 
     /// Returns true when the click was consumed by HUD chrome.
     fn handle_hud_click(&mut self, cursor: Pos2) -> bool {
+        // A DBusMenu popup from a tray icon is the topmost surface.
+        if self.tray_menu_open {
+            for (id, rect) in self.tray_menu_hits.clone() {
+                if !rect.contains(cursor) {
+                    continue;
+                }
+                if let Some(menu) = self.tray_menu.clone()
+                    && menu
+                        .entries
+                        .iter()
+                        .find(|entry| entry.id == id && !entry.separator)
+                        .is_some_and(|entry| entry.enabled)
+                {
+                    self.tray_service
+                        .menu_event(&menu.service, &menu.path, id, "clicked");
+                }
+                self.close_tray_menu();
+                return true;
+            }
+            self.close_tray_menu();
+            return true;
+        }
         // The Alt+Tab switcher floats above every other surface.
         if self.switcher.is_some() {
             if let Some((index, _)) = self
@@ -2556,6 +3009,8 @@ impl Hud {
                     if is_dir {
                         picker.enter(path);
                         self.wallpaper_picker = Some(picker);
+                    } else if let Some(slot) = picker.icon_slot.clone() {
+                        self.apply_icon(&slot, path);
                     } else {
                         self.apply_wallpaper(path);
                     }
@@ -2606,12 +3061,14 @@ impl Hud {
                             self.power_open = false;
                         }
                         PowerAction::Suspend => {
+                            // Lock first so resuming from sleep requires signing in.
+                            self.lock_session();
                             spawn_system("systemctl suspend");
                             self.power_open = false;
                             self.power_confirm = None;
                         }
                         PowerAction::Logout => {
-                            spawn_system("loginctl terminate-user \"$USER\"");
+                            self.logout_session();
                             self.power_open = false;
                             self.power_confirm = None;
                         }
@@ -2779,6 +3236,7 @@ impl Hud {
                     self.launch_shell_command(&command);
                 }
                 self.start_open = false;
+                self.start_query.clear();
                 return true;
             }
             for (index, rect) in self.start_item_hits.clone() {
@@ -2786,6 +3244,7 @@ impl Hud {
                     // Close the menu so the dock is visible, then resolve the
                     // click on release: a tap launches, a drag adds to the dock.
                     self.start_open = false;
+                    self.start_query.clear();
                     self.icon_drag = Some(IconDrag {
                         source: DragSource::App(index),
                         start: cursor,
@@ -2818,6 +3277,19 @@ impl Hud {
                 self.tray_drag_value = None;
                 self.apply_slider(SliderKind::Brightness, cursor.x, self.last_time, true);
                 return true;
+            }
+            if self.tray_sink.contains(cursor) {
+                if let Some(label) = self.audio.cycle_sink() {
+                    self.notify(tr("音频输出", "AUDIO OUTPUT"), &label, THEME.accent);
+                    self.audio.refresh();
+                }
+                return true;
+            }
+            for (key, rect) in self.tray_item_hits.clone() {
+                if rect.contains(cursor) {
+                    self.open_tray_item(&key, rect);
+                    return true;
+                }
             }
             for (id, rect) in self.tray_app_hits.clone() {
                 if !rect.contains(cursor) {
@@ -2913,6 +3385,15 @@ impl Hud {
                 self.focus_window(*id);
                 return true;
             }
+            for (key, rect) in &bar.sni_items {
+                if !rect.contains(cursor) {
+                    continue;
+                }
+                let key = key.clone();
+                let rect = *rect;
+                self.open_tray_item(&key, rect);
+                return true;
+            }
             if bar.tray.contains(cursor) {
                 self.tray_open = true;
                 self.tray_anchor = bar.tray;
@@ -2952,10 +3433,6 @@ impl Hud {
                 self.wifi_open = false;
                 self.notif_open = false;
                 self.refresh_wallpapers();
-                return true;
-            }
-            if bar.lock.contains(cursor) {
-                self.lock_session();
                 return true;
             }
             // Task list buttons: a click restores the window, a drag can drop
@@ -3070,6 +3547,17 @@ impl Hud {
                 return true;
             }
         }
+        if !self
+            .wayland
+            .as_ref()
+            .is_some_and(|wayland| wayland.has_windows())
+            && let Some(terminal) = self.terminal.as_mut()
+            && terminal.begin_selection(cursor)
+        {
+            self.terminal_selecting = true;
+            self.flush_input();
+            return true;
+        }
         false
     }
 
@@ -3136,7 +3624,7 @@ impl Hud {
         if self.pending_apps.len() > 6 {
             self.pending_apps.pop_front();
         }
-        self.notify("APP LAUNCHED", &name, THEME.accent);
+        self.notify(tr("应用已启动", "APP LAUNCHED"), &name, THEME.accent);
     }
 
     /// Launches the first discovered app whose name contains `needle`.
@@ -3193,7 +3681,7 @@ impl Hud {
 
     /// Bottom-left application dock: draggable shortcuts to apps, trash and home.
     fn draw_launcher(&mut self, painter: &Painter, rect: Rect) {
-        let inner = panel(painter, rect, "APPS // DOCK");
+        let inner = panel(painter, rect, tr("应用 // 停靠栏", "APPS // DOCK"));
         self.dock_rects.clear();
         if self.dock.is_empty() || inner.height() < 34.0 {
             return;
@@ -3290,7 +3778,14 @@ impl Hud {
     fn draw_dock_icon(&self, painter: &Painter, area: Rect, item: &DockItem) {
         match item {
             DockItem::App(name) => match self.apps.iter().position(|app| app.name == *name) {
-                Some(index) => draw_app_icon(painter, area, index, &self.apps, &self.app_icons),
+                Some(index) => draw_app_icon(
+                    painter,
+                    area,
+                    index,
+                    &self.apps,
+                    &self.app_icons,
+                    &self.custom_icons,
+                ),
                 None => {
                     painter.rect_stroke(
                         area,
@@ -3307,8 +3802,16 @@ impl Hud {
                     );
                 }
             },
-            DockItem::Trash => draw_trash_glyph(painter, area),
-            DockItem::Home => draw_home_glyph(painter, area),
+            DockItem::Trash => {
+                if !draw_custom_icon(painter, &self.custom_icons, "trash", area) {
+                    draw_trash_glyph(painter, area);
+                }
+            }
+            DockItem::Home => {
+                if !draw_custom_icon(painter, &self.custom_icons, "home", area) {
+                    draw_home_glyph(painter, area);
+                }
+            }
         }
     }
 
@@ -3329,7 +3832,14 @@ impl Hud {
             StrokeKind::Inside,
         );
         match (label, app) {
-            (_, Some(index)) => draw_app_icon(painter, ghost, index, &self.apps, &self.app_icons),
+            (_, Some(index)) => draw_app_icon(
+                painter,
+                ghost,
+                index,
+                &self.apps,
+                &self.app_icons,
+                &self.custom_icons,
+            ),
             (Some(name), None) => {
                 painter.text(
                     ghost.center(),
@@ -3415,7 +3925,7 @@ impl Hud {
                 self.files_scroll = 0;
                 self.refresh_files();
                 let label = self.files_dir.to_string_lossy().into_owned();
-                self.notify("FILES", &label, THEME.accent);
+                self.notify(tr("文件", "FILES"), &label, THEME.accent);
             }
             DockItem::Trash => {
                 let trash = home_dir().join(".local/share/Trash/files");
@@ -3423,7 +3933,7 @@ impl Hud {
                     self.files_dir = trash;
                     self.files_scroll = 0;
                     self.refresh_files();
-                    self.notify("FILES", tr("回收站", "Trash"), THEME.accent);
+                    self.notify(tr("文件", "FILES"), tr("回收站", "Trash"), THEME.accent);
                 } else {
                     self.notify(
                         tr("回收站为空", "TRASH EMPTY"),
@@ -3435,16 +3945,34 @@ impl Hud {
         }
     }
 
-    /// Focuses an existing window of `index`; `false` when the app is closed.
+    /// Focuses (or restores) a live window of `index`; `false` when the app
+    /// has no running window. Clicking a launcher icon never minimises.
     fn focus_running_app(&mut self, index: usize) -> bool {
-        let id = self
-            .window_apps
-            .iter()
-            .find(|(_, app)| **app == index)
-            .map(|(id, _)| *id);
-        match id {
-            Some(id) => {
-                self.activate_task(id);
+        let mut best: Option<(u8, u64)> = None;
+        for (id, app) in &self.window_apps {
+            if *app != index {
+                continue;
+            }
+            let live = self
+                .windows_cache
+                .iter()
+                .any(|info| info.id == *id && info.overlay.is_none());
+            if !live {
+                continue;
+            }
+            let score = match self.win_states.get(id) {
+                Some(state) => {
+                    (state.workspace != self.active_workspace) as u8 * 2 + state.minimized as u8
+                }
+                None => 1,
+            };
+            if best.is_none_or(|(best_score, _)| score < best_score) {
+                best = Some((score, *id));
+            }
+        }
+        match best {
+            Some((_, id)) => {
+                self.focus_window(id);
                 true
             }
             None => false,
@@ -3710,7 +4238,10 @@ impl Hud {
             painter.text(
                 pos2(cell.min.x + 30.0, cell.center().y),
                 Align2::LEFT_CENTER,
-                clamp_text(&format!("RUN // {command}"), 34),
+                clamp_text(
+                    &pick(format!("运行 // {command}"), format!("RUN // {command}")),
+                    34,
+                ),
                 FontId::monospace(9.0),
                 THEME.accent,
             );
@@ -3726,7 +4257,7 @@ impl Hud {
             let message = if self.start_query.trim_start().starts_with('>') {
                 tr("输入命令 · ENTER 运行", "TYPE A COMMAND · ENTER RUN")
             } else {
-                "NO MATCH"
+                tr("无匹配结果", "NO MATCH")
             };
             painter.text(
                 list.center(),
@@ -3892,6 +4423,18 @@ impl Hud {
         let height = (h * 0.62).clamp(340.0, 460.0);
         let rect = Rect::from_center_size(pos2(w * 0.5, h * 0.5), vec2(width, height));
         picker.rect = rect;
+        let icon_slot = picker
+            .icon_slot
+            .as_deref()
+            .and_then(crate::services::icons::slot);
+        let active_path: Option<PathBuf> = match picker.icon_slot.as_deref() {
+            Some(slot) => self
+                .settings
+                .icons
+                .get(slot)
+                .map(|raw| crate::services::icons::resolve(raw)),
+            None => self.wallpaper_path.as_deref().map(PathBuf::from),
+        };
 
         painter.rect_filled(
             Rect::from_min_max(pos2(0.0, 0.0), pos2(w, h)),
@@ -3922,17 +4465,34 @@ impl Hud {
             THEME.accent.linear_multiply(0.5),
         );
 
+        let (picker_title, picker_subtitle) = match icon_slot {
+            Some(slot) => {
+                let label = crate::services::icons::label(slot);
+                (
+                    pick(
+                        format!("选择图标 // {label}"),
+                        format!("SELECT ICON // {}", label.to_uppercase()),
+                    ),
+                    tr("图标文件", "ICON FILE").to_string(),
+                )
+            }
+            None => (
+                tr("选择壁纸", "SELECT WALLPAPER").to_string(),
+                tr("文件系统", "FILE SYSTEM").to_string(),
+            ),
+        };
+        let subtitle_x = rect.min.x + 30.0 + picker_title.chars().count() as f32 * 10.5;
         painter.text(
             pos2(rect.min.x + 18.0, rect.min.y + 19.0),
             Align2::LEFT_CENTER,
-            tr("选择壁纸", "SELECT WALLPAPER"),
+            picker_title,
             FontId::monospace(11.0),
             THEME.accent,
         );
         painter.text(
-            pos2(rect.min.x + 150.0, rect.min.y + 19.0),
+            pos2(subtitle_x, rect.min.y + 19.0),
             Align2::LEFT_CENTER,
-            "// FILE SYSTEM",
+            picker_subtitle,
             FontId::monospace(8.5),
             THEME.muted,
         );
@@ -4006,8 +4566,7 @@ impl Hud {
             if hovered {
                 painter.rect_filled(cell, 3.0, THEME.panel_alt);
             }
-            let active = !row.is_dir
-                && self.wallpaper_path.as_deref() == Some(row.path.to_string_lossy().as_ref());
+            let active = !row.is_dir && active_path.as_deref() == Some(row.path.as_path());
             if active || hovered {
                 painter.rect_filled(
                     Rect::from_min_max(
@@ -4100,13 +4659,20 @@ impl Hud {
             painter.rect_filled(thumb, 1.0, THEME.accent_dim);
         }
 
-        painter.text(
-            pos2(rect.min.x + 18.0, rect.max.y - 18.0),
-            Align2::LEFT_CENTER,
-            tr(
+        let picker_footer = match icon_slot {
+            Some(_) => tr(
+                "点击图片设为图标 · ESC 关闭",
+                "CLICK AN IMAGE TO SET ICON · ESC CLOSES",
+            ),
+            None => tr(
                 "点击图片立即应用 · ESC 关闭",
                 "CLICK AN IMAGE TO APPLY · ESC CLOSES",
             ),
+        };
+        painter.text(
+            pos2(rect.min.x + 18.0, rect.max.y - 18.0),
+            Align2::LEFT_CENTER,
+            picker_footer,
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -4120,105 +4686,174 @@ impl Hud {
         self.settings_hits.clear();
         if !self.settings_open {
             self.settings_rect = Rect::NOTHING;
+            self.settings_reset_armed = false;
             return;
         }
-        let width = (w * 0.56).clamp(540.0, 720.0);
-        let height = (h * 0.62).clamp(348.0, 440.0);
-        let rect = Rect::from_center_size(pos2(w * 0.5, h * 0.47), vec2(width, height));
+        let width = (w - 28.0).clamp(620.0, 1180.0);
+        let height = (h - 24.0).clamp(540.0, 860.0);
+        let rect = Rect::from_center_size(pos2(w * 0.5, h * 0.5), vec2(width, height));
         self.settings_rect = rect;
 
         painter.rect_filled(
-            rect.translate(vec2(4.0, 5.0)),
-            10.0,
-            Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+            rect.translate(vec2(8.0, 12.0)),
+            16.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 170),
         );
-        painter.rect_filled(rect, 10.0, Color32::from_rgb(3, 9, 7));
+        painter.rect_filled(rect, 16.0, Color32::from_rgb(4, 11, 8));
         painter.rect_stroke(
             rect,
-            10.0,
-            Stroke::new(1.0, THEME.accent),
-            StrokeKind::Inside,
-        );
-        painter.rect_stroke(
-            rect.shrink(2.0),
-            9.0,
-            Stroke::new(1.0, THEME.line),
+            16.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(47, 163, 107, 120)),
             StrokeKind::Inside,
         );
 
+        // Window header: title, subtitle and a comfortable close button.
+        let header = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.min.y + 64.0));
         painter.text(
-            pos2(rect.min.x + 18.0, rect.min.y + 19.0),
+            pos2(header.min.x + 24.0, header.min.y + 24.0),
             Align2::LEFT_CENTER,
-            "SYSTEM // SETTINGS",
-            FontId::monospace(11.0),
-            THEME.accent,
+            tr("设置", "Settings"),
+            FontId::proportional(20.0),
+            THEME.text,
         );
         painter.text(
-            pos2(rect.min.x + 190.0, rect.min.y + 19.0),
+            pos2(header.min.x + 24.0, header.min.y + 45.0),
             Align2::LEFT_CENTER,
-            tr("桌面环境设置", "DESKTOP ENVIRONMENT"),
-            FontId::monospace(9.0),
+            tr(
+                "调整外观、输入与会话行为，所有更改立即生效",
+                "Tune appearance, input and session behavior; changes apply immediately",
+            ),
+            FontId::proportional(11.0),
             THEME.muted,
         );
-
-        let close =
-            Rect::from_center_size(pos2(rect.max.x - 22.0, rect.min.y + 19.0), vec2(16.0, 16.0));
-        if self.cursor.is_some_and(|cursor| close.contains(cursor)) {
-            painter.rect_filled(close, 3.0, THEME.panel_alt);
+        let close = Rect::from_center_size(
+            pos2(rect.max.x - 34.0, header.min.y + 30.0),
+            vec2(30.0, 30.0),
+        );
+        let close_hovered = self.cursor.is_some_and(|cursor| close.contains(cursor));
+        if close_hovered {
+            painter.rect_filled(close, 8.0, SETTINGS_CARD_HOVER);
         }
-        let inner = close.shrink(4.0);
-        let stroke = Stroke::new(1.5, THEME.accent);
+        let inner = close.shrink(9.0);
+        let stroke = Stroke::new(
+            1.6,
+            if close_hovered {
+                THEME.accent
+            } else {
+                THEME.muted
+            },
+        );
         painter.line_segment([inner.left_top(), inner.right_bottom()], stroke);
         painter.line_segment([inner.right_top(), inner.left_bottom()], stroke);
         self.settings_hits.push((SettingAction::Close, close));
-
         painter.line_segment(
             [
-                pos2(rect.min.x + 12.0, rect.min.y + 36.0),
-                pos2(rect.max.x - 12.0, rect.min.y + 36.0),
+                pos2(rect.min.x, header.max.y),
+                pos2(rect.max.x, header.max.y),
             ],
             Stroke::new(1.0, THEME.line),
         );
 
-        // Sidebar categories.
+        // Sidebar: icon + label categories; narrows on compact windows.
+        let sidebar_width = if rect.width() < 960.0 { 176.0 } else { 212.0 };
         let side = Rect::from_min_max(
-            pos2(rect.min.x + 12.0, rect.min.y + 44.0),
-            pos2(rect.min.x + 142.0, rect.max.y - 36.0),
+            pos2(rect.min.x + 14.0, header.max.y + 14.0),
+            pos2(rect.min.x + 14.0 + sidebar_width, rect.max.y - 40.0),
         );
-        painter.rect_filled(side, 6.0, THEME.panel_alt);
         for (index, name) in SETTINGS_TABS.iter().enumerate() {
             let cell = Rect::from_min_size(
-                pos2(side.min.x + 4.0, side.min.y + 6.0 + index as f32 * 34.0),
-                vec2(side.width() - 8.0, 28.0),
+                pos2(side.min.x, side.min.y + index as f32 * 48.0),
+                vec2(side.width(), 42.0),
             );
             let selected = self.settings_tab == index;
             let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
             if selected {
-                painter.rect_filled(cell, 4.0, THEME.panel);
+                painter.rect_filled(cell, 9.0, SETTINGS_CARD_HOVER);
                 painter.rect_filled(
                     Rect::from_min_max(
-                        pos2(cell.min.x, cell.min.y + 4.0),
-                        pos2(cell.min.x + 2.0, cell.max.y - 4.0),
+                        pos2(cell.min.x + 1.0, cell.min.y + 9.0),
+                        pos2(cell.min.x + 4.0, cell.max.y - 9.0),
                     ),
-                    0.0,
+                    1.5,
                     THEME.accent,
                 );
             } else if hovered {
-                painter.rect_filled(cell, 4.0, THEME.panel);
+                painter.rect_filled(cell, 9.0, SETTINGS_CARD);
             }
+            let color = if selected {
+                THEME.accent
+            } else if hovered {
+                THEME.text
+            } else {
+                THEME.muted
+            };
+            draw_settings_tab_icon(
+                painter,
+                index,
+                pos2(cell.min.x + 28.0, cell.center().y),
+                color,
+            );
             painter.text(
-                pos2(cell.min.x + 12.0, cell.center().y),
+                pos2(cell.min.x + 50.0, cell.center().y),
                 Align2::LEFT_CENTER,
                 settings_tab_name(name),
-                FontId::monospace(10.0),
-                if selected { THEME.accent } else { THEME.text },
+                FontId::proportional(13.5),
+                if selected { THEME.text } else { color },
             );
             self.settings_hits.push((SettingAction::Tab(index), cell));
         }
+        // Reset button pinned to the bottom of the sidebar (two-step confirm).
+        let reset = Rect::from_min_size(
+            pos2(side.min.x, side.max.y - 38.0),
+            vec2(side.width(), 34.0),
+        );
+        let reset_hovered = self.cursor.is_some_and(|cursor| reset.contains(cursor));
+        if self.settings_reset_armed {
+            painter.rect_filled(reset, 8.0, THEME.danger);
+        } else if reset_hovered {
+            painter.rect_filled(reset, 8.0, SETTINGS_CARD_HOVER);
+        } else {
+            painter.rect_filled(reset, 8.0, SETTINGS_CARD);
+        }
+        painter.rect_stroke(
+            reset,
+            8.0,
+            Stroke::new(
+                1.0,
+                if self.settings_reset_armed {
+                    THEME.danger
+                } else {
+                    THEME.line
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            reset.center(),
+            Align2::CENTER_CENTER,
+            if self.settings_reset_armed {
+                tr("再次点击确认重置", "CLICK AGAIN TO CONFIRM")
+            } else {
+                tr("恢复默认设置", "RESTORE DEFAULTS")
+            },
+            FontId::proportional(11.5),
+            if self.settings_reset_armed {
+                Color32::from_rgb(8, 12, 10)
+            } else {
+                THEME.muted
+            },
+        );
+        self.settings_hits
+            .push((SettingAction::ResetDefaults, reset));
 
+        let full_content = Rect::from_min_max(
+            pos2(side.max.x + 28.0, header.max.y + 18.0),
+            pos2(rect.max.x - 28.0, rect.max.y - 42.0),
+        );
+        draw_settings_heading(painter, full_content, self.settings_tab);
         let content = Rect::from_min_max(
-            pos2(side.max.x + 22.0, side.min.y + 6.0),
-            pos2(rect.max.x - 22.0, rect.max.y - 42.0),
+            pos2(full_content.min.x, full_content.min.y + 62.0),
+            full_content.max,
         );
         match self.settings_tab {
             0 => {
@@ -4269,24 +4904,6 @@ impl Hud {
                     painter,
                     content,
                     3,
-                    tr("夜间模式", "NIGHT LIGHT"),
-                    &[
-                        (
-                            tr("开", "ON"),
-                            self.settings.night_light,
-                            SettingAction::NightLight(true),
-                        ),
-                        (
-                            tr("关", "OFF"),
-                            !self.settings.night_light,
-                            SettingAction::NightLight(false),
-                        ),
-                    ],
-                );
-                self.setting_row(
-                    painter,
-                    content,
-                    4,
                     tr("光标动态", "CURSOR MOTION"),
                     &[
                         (
@@ -4302,13 +4919,13 @@ impl Hud {
                     ],
                 );
                 painter.text(
-                    pos2(content.min.x, content.min.y + 198.0),
+                    pos2(content.min.x + 4.0, content.min.y + 4.0 * SETTING_ROW_STRIDE + 2.0),
                     Align2::LEFT_TOP,
                     tr(
                         "帧率越高动画越顺滑，CPU 占用也越高；窗口特效包含圆角、投影和开启动画。",
                         "Higher frame rates use more CPU; window effects add rounded corners, shadows and open animations.",
                     ),
-                    FontId::monospace(8.5),
+                    FontId::proportional(11.0),
                     THEME.muted,
                 );
             }
@@ -4365,8 +4982,13 @@ impl Hud {
                         ),
                     ],
                 );
-                let grid =
-                    Rect::from_min_max(pos2(content.min.x, content.min.y + 84.0), content.max);
+                let grid = Rect::from_min_max(
+                    pos2(
+                        content.min.x,
+                        content.min.y + 2.0 * SETTING_ROW_STRIDE + 4.0,
+                    ),
+                    content.max,
+                );
                 self.draw_pinned_grid(painter, grid);
             }
             2 => {
@@ -4502,22 +5124,21 @@ impl Hud {
                     ],
                 );
                 let button = Rect::from_min_size(
-                    pos2(content.min.x, content.min.y + 236.0),
-                    vec2(150.0, 30.0),
+                    pos2(
+                        content.min.x,
+                        content.min.y + 6.0 * SETTING_ROW_STRIDE + 6.0,
+                    ),
+                    vec2(168.0, 40.0),
                 );
                 let hovered = self.cursor.is_some_and(|cursor| button.contains(cursor));
                 painter.rect_filled(
                     button,
-                    4.0,
-                    if hovered {
-                        THEME.accent_dim
-                    } else {
-                        THEME.panel_alt
-                    },
+                    9.0,
+                    if hovered { THEME.accent } else { SETTINGS_CARD },
                 );
                 painter.rect_stroke(
                     button,
-                    4.0,
+                    9.0,
                     Stroke::new(1.0, THEME.accent),
                     StrokeKind::Inside,
                 );
@@ -4525,47 +5146,202 @@ impl Hud {
                     button.center(),
                     Align2::CENTER_CENTER,
                     tr("立即锁定", "LOCK NOW"),
-                    FontId::monospace(10.0),
-                    THEME.accent,
+                    FontId::proportional(12.5),
+                    if hovered {
+                        Color32::from_rgb(4, 12, 8)
+                    } else {
+                        THEME.accent
+                    },
                 );
                 self.settings_hits.push((SettingAction::LockNow, button));
+                let note_y = button.max.y + 16.0;
                 painter.text(
-                    pos2(content.min.x, content.min.y + 278.0),
+                    pos2(content.min.x + 4.0, note_y),
                     Align2::LEFT_TOP,
                     tr(
                         "锁定后输入系统账号和密码（PAM）即可登录，支持 root 或普通用户切换。",
                         "Sign in with any system account password (PAM), including root.",
                     ),
-                    FontId::monospace(8.5),
+                    FontId::proportional(11.0),
+                    THEME.muted,
+                );
+                if let Ok(display) = std::fs::read_to_string("/tmp/blackk-mirror-display") {
+                    let display = display.trim();
+                    if !display.is_empty() {
+                        painter.text(
+                            pos2(content.min.x + 4.0, note_y + 24.0),
+                            Align2::LEFT_TOP,
+                            pick(
+                                format!("OBS 屏幕采集 (XSHM)：X Server {display} · Display 0"),
+                                format!(
+                                    "OBS Display Capture (XSHM): X Server {display} · Display 0"
+                                ),
+                            ),
+                            FontId::proportional(11.0),
+                            THEME.accent,
+                        );
+                    }
+                }
+            }
+            3 => {
+                self.setting_row(
+                    painter,
+                    content,
+                    0,
+                    tr("指针速度", "POINTER SPEED"),
+                    &[
+                        (
+                            "0.5×",
+                            self.settings.pointer_speed_index() == 0,
+                            SettingAction::PointerSpeed(0),
+                        ),
+                        (
+                            "0.75×",
+                            self.settings.pointer_speed_index() == 1,
+                            SettingAction::PointerSpeed(1),
+                        ),
+                        (
+                            "1.0×",
+                            self.settings.pointer_speed_index() == 2,
+                            SettingAction::PointerSpeed(2),
+                        ),
+                        (
+                            "1.25×",
+                            self.settings.pointer_speed_index() == 3,
+                            SettingAction::PointerSpeed(3),
+                        ),
+                        (
+                            "1.5×",
+                            self.settings.pointer_speed_index() == 4,
+                            SettingAction::PointerSpeed(4),
+                        ),
+                        (
+                            "2.0×",
+                            self.settings.pointer_speed_index() == 5,
+                            SettingAction::PointerSpeed(5),
+                        ),
+                    ],
+                );
+                self.setting_row(
+                    painter,
+                    content,
+                    1,
+                    tr("触控板滚动", "TOUCHPAD SCROLL"),
+                    &[
+                        (
+                            tr("开", "ON"),
+                            self.settings.touchpad_scroll,
+                            SettingAction::TouchpadScroll(true),
+                        ),
+                        (
+                            tr("关", "OFF"),
+                            !self.settings.touchpad_scroll,
+                            SettingAction::TouchpadScroll(false),
+                        ),
+                    ],
+                );
+                self.setting_row(
+                    painter,
+                    content,
+                    2,
+                    tr("自然滚动", "NATURAL SCROLL"),
+                    &[
+                        (
+                            tr("开", "ON"),
+                            self.settings.touchpad_natural,
+                            SettingAction::TouchpadNatural(true),
+                        ),
+                        (
+                            tr("关", "OFF"),
+                            !self.settings.touchpad_natural,
+                            SettingAction::TouchpadNatural(false),
+                        ),
+                    ],
+                );
+                self.setting_row(
+                    painter,
+                    content,
+                    3,
+                    tr("轻点点击", "TAP TO CLICK"),
+                    &[
+                        (
+                            tr("开", "ON"),
+                            self.settings.touchpad_tap,
+                            SettingAction::TouchpadTap(true),
+                        ),
+                        (
+                            tr("关", "OFF"),
+                            !self.settings.touchpad_tap,
+                            SettingAction::TouchpadTap(false),
+                        ),
+                    ],
+                );
+                painter.text(
+                    pos2(content.min.x + 4.0, content.min.y + 4.0 * SETTING_ROW_STRIDE + 4.0),
+                    Align2::LEFT_TOP,
+                    tr(
+                        "触控板：单指移动、双指滚动、轻点点击；支持热插拔键鼠。终端选区后 Ctrl+Shift+C / V 复制粘贴。",
+                        "Touchpad: one-finger motion, two-finger scroll, tap-to-click; hot-plug keyboards/mice. Terminal selection + Ctrl+Shift+C/V.",
+                    ),
+                    FontId::proportional(11.0),
+                    THEME.muted,
+                );
+                painter.text(
+                    pos2(content.min.x + 4.0, content.min.y + 4.0 * SETTING_ROW_STRIDE + 28.0),
+                    Align2::LEFT_TOP,
+                    tr(
+                        "当前键位固定为 US；输入法需在 /etc/environment 设置 GTK_IM_MODULE / QT_IM_MODULE 并自启动 fcitx/ibus。",
+                        "Keyboard layout is fixed to US; input methods need GTK_IM_MODULE / QT_IM_MODULE in /etc/environment and autostarted fcitx/ibus.",
+                    ),
+                    FontId::proportional(11.0),
                     THEME.muted,
                 );
             }
-            _ => {
-                // Accent colour swatches; clicking one repaints the HUD.
+            4 => {
+                // Accent colour card; clicking a swatch repaints the HUD.
+                let accent_card = setting_row_rect(content, 0);
+                painter.rect_filled(accent_card, 10.0, SETTINGS_CARD);
+                painter.rect_stroke(
+                    accent_card,
+                    10.0,
+                    Stroke::new(1.0, THEME.line),
+                    StrokeKind::Inside,
+                );
                 painter.text(
-                    pos2(content.min.x, content.min.y + 3.0),
-                    Align2::LEFT_TOP,
+                    pos2(accent_card.min.x + 18.0, accent_card.min.y + 22.0),
+                    Align2::LEFT_CENTER,
                     tr("强调色", "ACCENT"),
-                    FontId::monospace(10.0),
+                    FontId::proportional(13.5),
                     THEME.text,
                 );
-                let swatch = 24.0;
+                painter.text(
+                    pos2(accent_card.min.x + 18.0, accent_card.min.y + 42.0),
+                    Align2::LEFT_CENTER,
+                    tr("界面高亮与焦点颜色", "Highlight and focus colour"),
+                    FontId::proportional(10.5),
+                    THEME.muted,
+                );
+                let swatch = 28.0;
+                let swatch_gap = 10.0;
+                let swatch_total = theme::ACCENTS.len() as f32 * swatch
+                    + (theme::ACCENTS.len() - 1) as f32 * swatch_gap;
+                let swatch_x = accent_card.max.x - 18.0 - swatch_total;
                 for (index, (name, rgb)) in theme::ACCENTS.iter().enumerate() {
-                    let cell = Rect::from_min_size(
+                    let cell = Rect::from_center_size(
                         pos2(
-                            content.min.x + 66.0 + index as f32 * (swatch + 8.0),
-                            content.min.y,
+                            swatch_x + index as f32 * (swatch + swatch_gap) + swatch * 0.5,
+                            accent_card.center().y,
                         ),
                         vec2(swatch, swatch),
                     );
                     let selected = self.settings.accent == *name;
                     let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
-                    painter.rect_filled(cell, 4.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    painter.rect_filled(cell, 7.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
                     painter.rect_stroke(
                         cell,
-                        4.0,
+                        7.0,
                         Stroke::new(
-                            if selected { 2.0 } else { 1.0 },
+                            if selected { 2.5 } else { 1.0 },
                             if selected {
                                 THEME.text
                             } else if hovered {
@@ -4580,35 +5356,51 @@ impl Hud {
                         .push((SettingAction::Accent(index), cell));
                 }
 
-                // Wallpaper: thumbnail tiles for `无`, the images found on
-                // disk, and a bracketed tile that opens the picker.
+                // Wallpaper card: thumbnail tiles for `无`, local images and
+                // the tile that opens the picker.
                 let ctx = painter.ctx().clone();
+                let options = self.wallpapers.clone();
+                let current = self.wallpaper_path.clone();
+                let per_row = 4usize;
+                let total = options.len() + 2;
+                let wp_rows = total.div_ceil(per_row);
+                let wp_card = Rect::from_min_size(
+                    pos2(content.min.x, content.min.y + SETTING_ROW_STRIDE),
+                    vec2(content.width(), 48.0 + wp_rows as f32 * 54.0 + 8.0),
+                );
+                painter.rect_filled(wp_card, 10.0, SETTINGS_CARD);
+                painter.rect_stroke(
+                    wp_card,
+                    10.0,
+                    Stroke::new(1.0, THEME.line),
+                    StrokeKind::Inside,
+                );
                 painter.text(
-                    pos2(content.min.x, content.min.y + 42.0),
-                    Align2::LEFT_TOP,
+                    pos2(wp_card.min.x + 18.0, wp_card.min.y + 20.0),
+                    Align2::LEFT_CENTER,
                     tr("壁纸", "WALLPAPER"),
-                    FontId::monospace(10.0),
+                    FontId::proportional(13.5),
                     THEME.text,
                 );
                 painter.text(
-                    pos2(content.max.x, content.min.y + 44.0),
-                    Align2::RIGHT_TOP,
+                    pos2(wp_card.max.x - 18.0, wp_card.min.y + 20.0),
+                    Align2::RIGHT_CENTER,
                     "PNG · JPG · WEBP · BMP · GIF",
-                    FontId::monospace(7.5),
+                    FontId::proportional(9.5),
                     THEME.muted,
                 );
-                let options = self.wallpapers.clone();
-                let current = self.wallpaper_path.clone();
-                let tile = vec2(92.0, 30.0);
-                let grid_x = content.min.x + 66.0;
-                let grid_top = content.min.y + 36.0;
-                let per_row = 3usize;
-                let total = options.len() + 2;
+                let tile_gap = 8.0;
+                let tile = vec2(
+                    (wp_card.width() - 36.0 - tile_gap * (per_row - 1) as f32) / per_row as f32,
+                    46.0,
+                );
+                let grid_x = wp_card.min.x + 18.0;
+                let grid_top = wp_card.min.y + 42.0;
                 for index in 0..total {
                     let cell = Rect::from_min_size(
                         pos2(
-                            grid_x + (index % per_row) as f32 * (tile.x + 6.0),
-                            grid_top + (index / per_row) as f32 * (tile.y + 6.0),
+                            grid_x + (index % per_row) as f32 * (tile.x + tile_gap),
+                            grid_top + (index / per_row) as f32 * (tile.y + tile_gap),
                         ),
                         tile,
                     );
@@ -4617,24 +5409,22 @@ impl Hud {
                         let selected = current.is_none();
                         painter.rect_filled(
                             cell,
-                            4.0,
+                            6.0,
                             if selected {
                                 THEME.accent_dim
                             } else if hovered {
-                                THEME.panel_alt
+                                SETTINGS_CARD_HOVER
                             } else {
-                                THEME.panel
+                                SETTINGS_CARD
                             },
                         );
                         painter.rect_stroke(
                             cell,
-                            4.0,
+                            6.0,
                             Stroke::new(
                                 if selected { 1.5 } else { 1.0 },
-                                if selected {
+                                if selected || hovered {
                                     THEME.accent
-                                } else if hovered {
-                                    THEME.accent_dim
                                 } else {
                                     THEME.line
                                 },
@@ -4645,7 +5435,7 @@ impl Hud {
                             cell.center(),
                             Align2::CENTER_CENTER,
                             tr("无壁纸", "NONE"),
-                            FontId::monospace(9.0),
+                            FontId::proportional(11.5),
                             if selected { THEME.accent } else { THEME.muted },
                         );
                         self.settings_hits
@@ -4653,34 +5443,24 @@ impl Hud {
                     } else if index > options.len() {
                         painter.rect_filled(
                             cell,
-                            4.0,
+                            6.0,
                             if hovered {
-                                THEME.panel_alt
+                                SETTINGS_CARD_HOVER
                             } else {
-                                THEME.panel
+                                SETTINGS_CARD
                             },
                         );
-                        bracket_frame(
-                            painter,
+                        painter.rect_stroke(
                             cell,
-                            if hovered {
-                                THEME.accent
-                            } else {
-                                THEME.accent_dim
-                            },
+                            6.0,
+                            Stroke::new(1.0, if hovered { THEME.accent } else { THEME.line }),
+                            StrokeKind::Inside,
                         );
                         painter.text(
-                            pos2(cell.center().x - 28.0, cell.center().y),
+                            cell.center(),
                             Align2::CENTER_CENTER,
-                            "+",
-                            FontId::monospace(13.0),
-                            THEME.accent,
-                        );
-                        painter.text(
-                            pos2(cell.center().x + 10.0, cell.center().y),
-                            Align2::CENTER_CENTER,
-                            tr("添加壁纸", "ADD"),
-                            FontId::monospace(8.5),
+                            tr("＋ 添加壁纸", "＋ ADD WALLPAPER"),
+                            FontId::proportional(11.5),
                             if hovered { THEME.accent } else { THEME.text },
                         );
                         self.settings_hits
@@ -4694,11 +5474,11 @@ impl Hud {
                             .unwrap_or("image");
                         painter.rect_filled(
                             cell,
-                            4.0,
+                            6.0,
                             if hovered {
-                                THEME.panel_alt
+                                SETTINGS_CARD_HOVER
                             } else {
-                                THEME.panel
+                                SETTINGS_CARD
                             },
                         );
                         if let Some((texture, size)) = self.wallpaper_thumb(&ctx, path) {
@@ -4706,39 +5486,29 @@ impl Hud {
                             // Scrims keep the caption readable on bright photos.
                             painter.rect_filled(
                                 cell,
-                                4.0,
-                                Color32::from_rgba_unmultiplied(0, 0, 0, 40),
+                                6.0,
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 36),
                             );
                             painter.rect_filled(
-                                Rect::from_min_max(pos2(cell.min.x, cell.max.y - 12.0), cell.max),
+                                Rect::from_min_max(pos2(cell.min.x, cell.max.y - 16.0), cell.max),
                                 0.0,
-                                Color32::from_rgba_unmultiplied(0, 0, 0, 170),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 180),
                             );
                         }
                         painter.text(
-                            pos2(cell.center().x, cell.max.y - 6.0),
+                            pos2(cell.center().x, cell.max.y - 9.0),
                             Align2::CENTER_CENTER,
-                            clamp_text(name, 11),
-                            FontId::monospace(7.5),
+                            clamp_text(name, 14),
+                            FontId::proportional(9.5),
                             if selected { THEME.accent } else { THEME.text },
                         );
-                        if selected {
-                            painter.rect_stroke(
-                                cell.expand(1.0),
-                                5.0,
-                                Stroke::new(1.0, THEME.accent.linear_multiply(0.45)),
-                                StrokeKind::Outside,
-                            );
-                        }
                         painter.rect_stroke(
                             cell,
-                            4.0,
+                            6.0,
                             Stroke::new(
                                 if selected { 1.5 } else { 1.0 },
-                                if selected {
+                                if selected || hovered {
                                     THEME.accent
-                                } else if hovered {
-                                    THEME.accent_dim
                                 } else {
                                     THEME.line
                                 },
@@ -4750,10 +5520,13 @@ impl Hud {
                     }
                 }
 
-                let keyboard_y = grid_top + total.div_ceil(per_row) as f32 * (tile.y + 6.0) + 14.0;
+                let rows_area = Rect::from_min_size(
+                    pos2(content.min.x, wp_card.max.y + 10.0),
+                    vec2(content.width(), content.max.y - (wp_card.max.y + 10.0)),
+                );
                 self.setting_row(
                     painter,
-                    Rect::from_min_size(pos2(content.min.x, keyboard_y - 3.0), content.size()),
+                    rows_area,
                     0,
                     tr("虚拟键盘", "KEYBOARD"),
                     &[
@@ -4769,11 +5542,10 @@ impl Hud {
                         ),
                     ],
                 );
-                let style_y = keyboard_y + 40.0;
                 self.setting_row(
                     painter,
-                    Rect::from_min_size(pos2(content.min.x, style_y - 3.0), content.size()),
-                    0,
+                    rows_area,
+                    1,
                     tr("光标样式", "CURSOR STYLE"),
                     &[
                         (
@@ -4793,11 +5565,10 @@ impl Hud {
                         ),
                     ],
                 );
-                let effect_y = style_y + 40.0;
                 self.setting_row(
                     painter,
-                    Rect::from_min_size(pos2(content.min.x, effect_y - 3.0), content.size()),
-                    0,
+                    rows_area,
+                    2,
                     tr("按键动效", "KEY EFFECT"),
                     &[
                         (
@@ -4822,11 +5593,10 @@ impl Hud {
                         ),
                     ],
                 );
-                let sound_y = effect_y + 40.0;
                 self.setting_row(
                     painter,
-                    Rect::from_min_size(pos2(content.min.x, sound_y - 3.0), content.size()),
-                    0,
+                    rows_area,
+                    3,
                     tr("音效", "SOUND"),
                     &[
                         (
@@ -4841,11 +5611,10 @@ impl Hud {
                         ),
                     ],
                 );
-                let scale_y = sound_y + 40.0;
                 self.setting_row(
                     painter,
-                    Rect::from_min_size(pos2(content.min.x, scale_y - 3.0), content.size()),
-                    0,
+                    rows_area,
+                    4,
                     tr("界面缩放", "UI SCALE"),
                     &[
                         (
@@ -4876,20 +5645,44 @@ impl Hud {
                     ],
                 );
             }
+            5 => {
+                self.draw_icon_settings(painter, content);
+            }
+            _ => {}
         }
 
+        let footer_y = rect.max.y - 20.0;
+        painter.line_segment(
+            [
+                pos2(rect.min.x + 14.0, footer_y - 16.0),
+                pos2(rect.max.x - 14.0, footer_y - 16.0),
+            ],
+            Stroke::new(1.0, THEME.line),
+        );
         painter.text(
-            pos2(rect.min.x + 16.0, rect.max.y - 1.0),
-            Align2::LEFT_BOTTOM,
+            pos2(rect.min.x + 22.0, footer_y),
+            Align2::LEFT_CENTER,
             "~/.config/blackk-ui/settings.conf",
-            FontId::monospace(7.5),
+            FontId::proportional(10.0),
             THEME.muted,
         );
         painter.text(
-            pos2(rect.max.x - 16.0, rect.max.y - 1.0),
-            Align2::RIGHT_BOTTOM,
-            tr("SUPER+K 切换", "SUPER+K TOGGLE"),
-            FontId::monospace(7.5),
+            pos2(rect.center().x, footer_y),
+            Align2::CENTER_CENTER,
+            format!(
+                "{}×{}  ·  v{}",
+                self.screen_size.0 as u32,
+                self.screen_size.1 as u32,
+                env!("CARGO_PKG_VERSION")
+            ),
+            FontId::proportional(10.0),
+            THEME.muted,
+        );
+        painter.text(
+            pos2(rect.max.x - 22.0, footer_y),
+            Align2::RIGHT_CENTER,
+            tr("Super + K 打开 / 关闭", "Super + K to toggle"),
+            FontId::proportional(10.0),
             THEME.muted,
         );
     }
@@ -4904,9 +5697,11 @@ impl Hud {
         net: &NetState,
     ) {
         self.tray_app_hits.clear();
+        self.tray_item_hits.clear();
         self.tray_volume_slider = Rect::NOTHING;
         self.tray_brightness_slider = Rect::NOTHING;
         self.tray_mute = Rect::NOTHING;
+        self.tray_sink = Rect::NOTHING;
         if !self.tray_open {
             self.tray_rect = Rect::NOTHING;
             return;
@@ -4923,8 +5718,14 @@ impl Hud {
         } else {
             shown as f32 * 20.0
         };
+        let sni_shown = self.tray_items.len().min(4);
+        let sni_height = if sni_shown == 0 {
+            0.0
+        } else {
+            14.0 + sni_shown as f32 * 20.0 + 4.0
+        };
         let width = 300.0;
-        let height = (238.0 + list_height).min(460.0);
+        let height = (258.0 + sni_height + list_height).min(520.0);
         let anchor = self.tray_anchor;
         let right = anchor.max.x.min(screen.max.x - 6.0);
         let above = anchor.center().y > screen.center().y;
@@ -4949,7 +5750,7 @@ impl Hud {
             6.0,
             Color32::from_rgba_unmultiplied(0, 0, 0, 150),
         );
-        let inner = panel(painter, rect, "SYSTEM // TRAY");
+        let inner = panel(painter, rect, tr("系统 // 托盘", "SYSTEM // TRAY"));
         let left = inner.min.x;
         let right = inner.max.x;
         let top = inner.min.y;
@@ -4959,7 +5760,7 @@ impl Hud {
         painter.text(
             pos2(left, top),
             Align2::LEFT_TOP,
-            "NETWORK",
+            tr("网络", "NETWORK"),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -4967,7 +5768,7 @@ impl Hud {
             (false, false) => format!("{} · {}", net.iface, net.local_ip),
             (false, true) => net.iface.clone(),
             (true, false) => net.local_ip.clone(),
-            _ => String::from("OFFLINE"),
+            _ => tr("离线", "OFFLINE").to_string(),
         };
         painter.text(
             pos2(right, top),
@@ -5007,11 +5808,12 @@ impl Hud {
             audio.volume,
             audio.muted,
             audio.available,
+            &self.custom_icons,
         );
         painter.text(
             pos2(left + 18.0, audio_y + 5.0),
             Align2::LEFT_CENTER,
-            "AUDIO",
+            tr("音频", "AUDIO"),
             FontId::monospace(8.0),
             if mute_hovered {
                 THEME.accent
@@ -5022,7 +5824,7 @@ impl Hud {
         let audio_text = if !audio.available {
             String::from("N/A")
         } else if audio.muted {
-            String::from("MUTED")
+            tr("静音", "MUTED").to_string()
         } else {
             format!("{}%", audio.volume)
         };
@@ -5039,15 +5841,6 @@ impl Hud {
                 THEME.accent
             },
         );
-        if let Some(backend) = audio.backend {
-            painter.text(
-                pos2(right, audio_y + 5.0 - 11.0),
-                Align2::RIGHT_BOTTOM,
-                backend.to_uppercase(),
-                FontId::monospace(6.5),
-                THEME.muted,
-            );
-        }
         let volume_slider =
             Rect::from_min_size(pos2(left, audio_y + 17.0), vec2(right - left, 8.0));
         self.tray_volume_slider = volume_slider.expand2(vec2(0.0, 6.0));
@@ -5065,21 +5858,67 @@ impl Hud {
             audio.available,
             volume_hot,
         );
+        // OUTPUT: current playback device; click to cycle when several exist.
+        let sink_row = Rect::from_min_size(pos2(left, audio_y + 34.0), vec2(right - left, 14.0));
+        let default_sink = audio.sinks.iter().find(|sink| sink.default);
+        let sink_switchable = audio.sinks.len() > 1;
+        let sink_text = match (audio.backend, default_sink) {
+            (Some(backend), Some(sink)) => format!(
+                "{} · {}{}",
+                backend.to_uppercase(),
+                clamp_text(&sink.label, 22),
+                if sink_switchable { " ⇄" } else { "" }
+            ),
+            (Some(backend), None) => backend.to_uppercase().to_string(),
+            (None, _) => tr("未检测到输出设备", "NO OUTPUT DEVICE").to_string(),
+        };
+        let sink_hovered =
+            sink_switchable && cursor.is_some_and(|cursor| sink_row.contains(cursor));
+        if sink_switchable {
+            self.tray_sink = sink_row;
+            if sink_hovered {
+                painter.rect_filled(sink_row, 2.0, THEME.panel_alt);
+                painter.rect_stroke(
+                    sink_row,
+                    2.0,
+                    Stroke::new(1.0, THEME.accent_dim),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        painter.text(
+            pos2(left + 2.0, sink_row.center().y),
+            Align2::LEFT_CENTER,
+            tr("输出", "OUTPUT"),
+            FontId::monospace(7.5),
+            THEME.muted,
+        );
+        painter.text(
+            pos2(right - 2.0, sink_row.center().y),
+            Align2::RIGHT_CENTER,
+            sink_text,
+            FontId::monospace(7.5),
+            if sink_hovered {
+                THEME.accent
+            } else {
+                THEME.muted
+            },
+        );
         painter.line_segment(
-            [pos2(left, top + 72.0), pos2(right, top + 72.0)],
+            [pos2(left, top + 92.0), pos2(right, top + 92.0)],
             Stroke::new(1.0, THEME.line),
         );
 
         // BRIGHTNESS: backlight slider (disabled when no panel backlight exists).
-        let bright_y = top + 80.0;
+        let bright_y = top + 100.0;
         draw_sun_glyph(painter, pos2(left + 7.0, bright_y + 5.0), 5.0);
         painter.text(
             pos2(left + 18.0, bright_y + 5.0),
             Align2::LEFT_CENTER,
             if power.software {
-                "BRIGHTNESS · SW"
+                tr("亮度 · 软件", "BRIGHTNESS · SW")
             } else {
-                "BRIGHTNESS"
+                tr("亮度", "BRIGHTNESS")
             },
             FontId::monospace(8.0),
             THEME.muted,
@@ -5111,17 +5950,18 @@ impl Hud {
             bright_hot,
         );
         painter.line_segment(
-            [pos2(left, top + 114.0), pos2(right, top + 114.0)],
+            [pos2(left, top + 134.0), pos2(right, top + 134.0)],
             Stroke::new(1.0, THEME.line),
         );
 
         // POWER: battery charge, charging state and estimated time left.
-        let power_y = top + 122.0;
+        let power_y = top + 142.0;
         let power_label = match power.battery.as_ref() {
-            Some(battery) if !battery.name.is_empty() => {
-                format!("POWER // {}", battery.name.to_uppercase())
-            }
-            _ => String::from("POWER"),
+            Some(battery) if !battery.name.is_empty() => pick(
+                format!("电源 // {}", battery.name.to_uppercase()),
+                format!("POWER // {}", battery.name.to_uppercase()),
+            ),
+            _ => tr("电源", "POWER").to_string(),
         };
         painter.text(
             pos2(left, power_y),
@@ -5133,15 +5973,20 @@ impl Hud {
         let (power_headline, power_detail) = match power.battery.as_ref() {
             Some(battery) => {
                 let state = match battery.status.as_str() {
-                    "Charging" => String::from("CHARGING"),
-                    "Discharging" => String::from("DISCHARGING"),
-                    "Full" => String::from("FULL"),
-                    "" => String::from("BATTERY"),
+                    "Charging" => tr("充电中", "CHARGING").to_string(),
+                    "Discharging" => tr("放电中", "DISCHARGING").to_string(),
+                    "Full" => tr("已充满", "FULL").to_string(),
+                    "" => tr("电池", "BATTERY").to_string(),
                     other => other.to_uppercase(),
                 };
                 let time = battery
                     .minutes_left()
-                    .map(|minutes| format!(" · {}h{:02}m", minutes / 60, minutes % 60))
+                    .map(|minutes| {
+                        pick(
+                            format!(" · {}小时{:02}分", minutes / 60, minutes % 60),
+                            format!(" · {}h{:02}m", minutes / 60, minutes % 60),
+                        )
+                    })
                     .unwrap_or_default();
                 (
                     format!("{} · {}", battery.percent, state),
@@ -5149,12 +5994,28 @@ impl Hud {
                 )
             }
             None => (
-                String::from(if power.on_ac { "AC" } else { "NO POWER" }),
-                String::from(if power.on_ac {
-                    "AC POWER"
-                } else {
-                    "NO BATTERY"
-                }),
+                tr(
+                    if power.on_ac {
+                        "交流电源"
+                    } else {
+                        "无电源"
+                    },
+                    if power.on_ac { "AC" } else { "NO POWER" },
+                )
+                .to_string(),
+                tr(
+                    if power.on_ac {
+                        "外接电源"
+                    } else {
+                        "未检测到电池"
+                    },
+                    if power.on_ac {
+                        "AC POWER"
+                    } else {
+                        "NO BATTERY"
+                    },
+                )
+                .to_string(),
             ),
         };
         painter.text(
@@ -5182,6 +6043,7 @@ impl Hud {
             8.0,
             power.battery.as_ref(),
             power.on_ac,
+            &self.custom_icons,
         );
         painter.text(
             pos2(left + 20.0, power_y + 16.0),
@@ -5191,24 +6053,80 @@ impl Hud {
             THEME.text,
         );
         painter.line_segment(
-            [pos2(left, top + 158.0), pos2(right, top + 158.0)],
+            [pos2(left, top + 178.0), pos2(right, top + 178.0)],
             Stroke::new(1.0, THEME.line),
         );
 
+        let mut running_y = top + 186.0;
+        if sni_shown > 0 {
+            let sni_top = top + 182.0;
+            painter.text(
+                pos2(left, sni_top),
+                Align2::LEFT_TOP,
+                pick(
+                    format!("托盘图标 // {sni_shown}"),
+                    format!("TRAY ICONS // {sni_shown}"),
+                ),
+                FontId::monospace(8.0),
+                THEME.muted,
+            );
+            let mut sni_hits = Vec::new();
+            for (index, item) in self.tray_items.iter().take(sni_shown).enumerate() {
+                let row = Rect::from_min_size(
+                    pos2(left, sni_top + 14.0 + index as f32 * 20.0),
+                    vec2(right - left, 20.0),
+                );
+                if cursor.is_some_and(|cursor| row.contains(cursor)) {
+                    painter.rect_filled(row, 2.0, THEME.panel_alt);
+                }
+                let icon = Rect::from_min_size(
+                    pos2(row.min.x + 3.0, row.center().y - 7.0),
+                    vec2(14.0, 14.0),
+                );
+                draw_tray_icon(
+                    painter,
+                    icon,
+                    item,
+                    self.tray_icon_textures
+                        .get(&item.key)
+                        .and_then(|(_, texture)| texture.as_ref()),
+                );
+                let title = if item.title.trim().is_empty() {
+                    tr("托盘应用", "TRAY APP")
+                } else {
+                    &item.title
+                };
+                painter.text(
+                    pos2(icon.max.x + 5.0, row.center().y),
+                    Align2::LEFT_CENTER,
+                    clamp_text(title, 22),
+                    FontId::monospace(9.0),
+                    THEME.text,
+                );
+                sni_hits.push((item.key.clone(), row));
+            }
+            self.tray_item_hits = sni_hits;
+            running_y += 14.0 + sni_shown as f32 * 20.0 + 6.0;
+            painter.line_segment(
+                [pos2(left, running_y - 4.0), pos2(right, running_y - 4.0)],
+                Stroke::new(1.0, THEME.line_soft),
+            );
+        }
+
         painter.text(
-            pos2(left, top + 166.0),
+            pos2(left, running_y),
             Align2::LEFT_TOP,
-            format!("RUNNING // {shown}"),
+            pick(format!("运行中 // {shown}"), format!("RUNNING // {shown}")),
             FontId::monospace(8.0),
             THEME.muted,
         );
 
-        let list_top = top + 182.0;
+        let list_top = running_y + 16.0;
         if shown == 0 {
             painter.text(
                 pos2(left, list_top),
                 Align2::LEFT_TOP,
-                "NO RUNNING APPS",
+                tr("暂无运行中的应用", "NO RUNNING APPS"),
                 FontId::monospace(9.0),
                 THEME.muted,
             );
@@ -5236,14 +6154,21 @@ impl Hud {
             );
             let mapped = self.window_apps.get(&info.id).copied();
             match mapped {
-                Some(index) => draw_app_icon(painter, icon, index, &self.apps, &self.app_icons),
-                None => draw_generic_window_icon(painter, icon, THEME.accent),
+                Some(index) => draw_app_icon(
+                    painter,
+                    icon,
+                    index,
+                    &self.apps,
+                    &self.app_icons,
+                    &self.custom_icons,
+                ),
+                None => draw_generic_window_icon(painter, icon, THEME.accent, &self.custom_icons),
             }
             let label = match mapped.and_then(|index| self.apps.get(index)) {
                 Some(app) => clamp_text(&app.name, 20),
                 None => {
                     let title = if info.title.is_empty() {
-                        "WINDOW"
+                        tr("窗口", "WINDOW")
                     } else {
                         &info.title
                     };
@@ -5261,9 +6186,12 @@ impl Hud {
             );
             let workspace = state.map(|state| state.workspace).unwrap_or(0);
             let tag = if workspace != self.active_workspace {
-                format!("WS{}", workspace + 1)
+                pick(
+                    format!("工{}", workspace + 1),
+                    format!("WS{}", workspace + 1),
+                )
             } else if minimized {
-                String::from("MIN")
+                tr("最小化", "MIN").to_string()
             } else {
                 String::new()
             };
@@ -5289,53 +6217,23 @@ impl Hud {
             return;
         }
         let confirm = self.power_confirm;
-        let actions: Vec<(PowerAction, &str, &str, Color32)> = if let Some(action) = confirm {
+        let actions: Vec<(PowerAction, &str, Color32)> = if let Some(action) = confirm {
             let label = match action {
                 PowerAction::Shutdown => tr("确认关机？", "SHUT DOWN?"),
                 PowerAction::Reboot => tr("确认重启？", "RESTART?"),
                 _ => tr("确认操作？", "CONFIRM?"),
             };
             vec![
-                (PowerAction::Confirm, label, "CONFIRM", THEME.danger),
-                (
-                    PowerAction::Cancel,
-                    tr("取消", "Cancel"),
-                    "CANCEL",
-                    THEME.muted,
-                ),
+                (PowerAction::Confirm, label, THEME.danger),
+                (PowerAction::Cancel, tr("取消", "Cancel"), THEME.muted),
             ]
         } else {
             vec![
-                (
-                    PowerAction::Suspend,
-                    tr("挂起", "Suspend"),
-                    "SUSPEND",
-                    THEME.cyan,
-                ),
-                (
-                    PowerAction::Reboot,
-                    tr("重启", "Restart"),
-                    "REBOOT",
-                    THEME.warn,
-                ),
-                (
-                    PowerAction::Shutdown,
-                    tr("关机", "Shut down"),
-                    "SHUTDOWN",
-                    THEME.danger,
-                ),
-                (
-                    PowerAction::Logout,
-                    tr("注销", "Log out"),
-                    "LOGOUT",
-                    THEME.accent,
-                ),
-                (
-                    PowerAction::Cancel,
-                    tr("取消", "Cancel"),
-                    "CANCEL",
-                    THEME.muted,
-                ),
+                (PowerAction::Suspend, tr("挂起", "Suspend"), THEME.cyan),
+                (PowerAction::Reboot, tr("重启", "Restart"), THEME.warn),
+                (PowerAction::Shutdown, tr("关机", "Shut down"), THEME.danger),
+                (PowerAction::Logout, tr("注销", "Log out"), THEME.cyan),
+                (PowerAction::Cancel, tr("取消", "Cancel"), THEME.muted),
             ]
         };
         let width = 196.0;
@@ -5364,15 +6262,15 @@ impl Hud {
             painter,
             rect,
             if confirm.is_some() {
-                "POWER // CONFIRM"
+                tr("电源 // 确认", "POWER // CONFIRM")
             } else {
-                "POWER // SESSION"
+                tr("电源 // 会话", "POWER // SESSION")
             },
         );
         let left = inner.min.x;
         let right = inner.max.x;
         let mut y = inner.min.y;
-        for (action, zh, en, tone) in actions {
+        for (action, label, tone) in actions {
             let row = Rect::from_min_size(pos2(left, y), vec2(right - left, row_height));
             let hovered = self.cursor.is_some_and(|cursor| row.contains(cursor));
             if hovered {
@@ -5389,16 +6287,9 @@ impl Hud {
             painter.text(
                 pos2(row.min.x + 10.0, row.center().y),
                 Align2::LEFT_CENTER,
-                zh,
+                label,
                 FontId::monospace(10.0),
-                THEME.text,
-            );
-            painter.text(
-                pos2(row.max.x - 8.0, row.center().y),
-                Align2::RIGHT_CENTER,
-                en,
-                FontId::monospace(7.0),
-                if hovered { tone } else { THEME.muted },
+                if hovered { tone } else { THEME.text },
             );
             self.power_hits.push((action, row));
             y += row_height;
@@ -5417,7 +6308,7 @@ impl Hud {
             } else {
                 THEME.danger
             };
-            self.notify("WIFI", &message, tone);
+            self.notify(tr("无线网络", "WIFI"), &message, tone);
         }
     }
 
@@ -5524,7 +6415,11 @@ impl Hud {
             6.0,
             Color32::from_rgba_unmultiplied(0, 0, 0, 150),
         );
-        let inner = panel(painter, rect, "SYSTEM // TASK MANAGER");
+        let inner = panel(
+            painter,
+            rect,
+            tr("系统 // 任务管理器", "SYSTEM // TASK MANAGER"),
+        );
         let left = inner.min.x;
         let right = inner.max.x;
 
@@ -5580,14 +6475,14 @@ impl Hud {
         painter.text(
             pos2(left, header_y),
             Align2::LEFT_TOP,
-            "PID",
+            tr("进程号", "PID"),
             FontId::monospace(8.0),
             THEME.muted,
         );
         painter.text(
             pos2(left + 64.0, header_y),
             Align2::LEFT_TOP,
-            "NAME",
+            tr("名称", "NAME"),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -5601,7 +6496,7 @@ impl Hud {
         painter.text(
             pos2(right, header_y),
             Align2::RIGHT_TOP,
-            "MEM",
+            tr("内存", "MEM"),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -5676,7 +6571,7 @@ impl Hud {
             painter.text(
                 list.center(),
                 Align2::CENTER_CENTER,
-                "NO PROCESS DATA",
+                tr("暂无进程数据", "NO PROCESS DATA"),
                 FontId::monospace(10.0),
                 THEME.muted,
             );
@@ -5767,9 +6662,9 @@ impl Hud {
             Color32::from_rgba_unmultiplied(0, 0, 0, 150),
         );
         let title = if password_mode {
-            "WIFI // PASSWORD"
+            tr("无线网络 // 密码", "WIFI // PASSWORD")
         } else {
-            "WIFI // NETWORKS"
+            tr("无线网络 // 网络", "WIFI // NETWORKS")
         };
         let inner = panel(painter, rect, title);
         let left = inner.min.x;
@@ -5815,7 +6710,7 @@ impl Hud {
                 pos2(field.min.x + 8.0, field.center().y),
                 Align2::LEFT_CENTER,
                 if masked.is_empty() {
-                    "PASSWORD"
+                    tr("密码", "PASSWORD")
                 } else {
                     &masked
                 },
@@ -5842,14 +6737,14 @@ impl Hud {
             popup_button(
                 painter,
                 connect,
-                tr("连接 CONNECT", "CONNECT"),
+                tr("连接", "CONNECT"),
                 cursor.is_some_and(|cursor| connect.contains(cursor)),
                 THEME.accent,
             );
             popup_button(
                 painter,
                 cancel,
-                tr("取消 CANCEL", "CANCEL"),
+                tr("取消", "CANCEL"),
                 cursor.is_some_and(|cursor| cancel.contains(cursor)),
                 THEME.muted,
             );
@@ -5983,9 +6878,9 @@ impl Hud {
         }
         if state.networks.is_empty() {
             let message = state.message.as_deref().unwrap_or(if state.scanning {
-                "SCANNING..."
+                tr("正在扫描…", "SCANNING...")
             } else {
-                "WIFI UNAVAILABLE"
+                tr("无线网络不可用", "WIFI UNAVAILABLE")
             });
             painter.text(
                 pos2(list.center().x, list.min.y + 18.0),
@@ -6063,7 +6958,7 @@ impl Hud {
             6.0,
             Color32::from_rgba_unmultiplied(0, 0, 0, 150),
         );
-        let inner = panel(painter, rect, "MESSAGES // NOTIFY");
+        let inner = panel(painter, rect, tr("消息 // 通知", "MESSAGES // NOTIFY"));
         let left = inner.min.x;
         let right = inner.max.x;
         let cursor = self.cursor;
@@ -6176,7 +7071,7 @@ impl Hud {
         popup_button(
             painter,
             clear,
-            tr("清空 CLEAR", "CLEAR"),
+            tr("清空", "CLEAR"),
             cursor.is_some_and(|cursor| clear.contains(cursor)),
             THEME.warn,
         );
@@ -6211,7 +7106,7 @@ impl Hud {
             6.0,
             Color32::from_rgba_unmultiplied(0, 0, 0, 150),
         );
-        let inner = panel(painter, rect, "CLOCK // CALENDAR");
+        let inner = panel(painter, rect, tr("时钟 // 日历", "CLOCK // CALENDAR"));
         let cursor = self.cursor;
         let prev =
             Rect::from_center_size(pos2(rect.max.x - 62.0, rect.min.y + 17.0), vec2(18.0, 18.0));
@@ -6382,7 +7277,7 @@ impl Hud {
             8.0,
             Color32::from_rgba_unmultiplied(0, 0, 0, 170),
         );
-        let inner = panel(painter, rect, "SWITCH // ALT+TAB");
+        let inner = panel(painter, rect, tr("切换 // ALT+TAB", "SWITCH // ALT+TAB"));
         let left = inner.min.x;
         let right = inner.max.x;
         let cursor = self.cursor;
@@ -6413,14 +7308,21 @@ impl Hud {
             );
             let mapped = self.window_apps.get(id).copied();
             match mapped {
-                Some(index) => draw_app_icon(painter, icon, index, &self.apps, &self.app_icons),
-                None => draw_generic_window_icon(painter, icon, THEME.accent),
+                Some(index) => draw_app_icon(
+                    painter,
+                    icon,
+                    index,
+                    &self.apps,
+                    &self.app_icons,
+                    &self.custom_icons,
+                ),
+                None => draw_generic_window_icon(painter, icon, THEME.accent, &self.custom_icons),
             }
             let label = match mapped.and_then(|index| self.apps.get(index)) {
                 Some(app) => clamp_text(&app.name, 26),
                 None => {
                     let title = if info.title.is_empty() {
-                        "WINDOW"
+                        tr("窗口", "WINDOW")
                     } else {
                         &info.title
                     };
@@ -6567,6 +7469,7 @@ impl Hud {
                 osd.value,
                 osd.kind == OsdKind::Mute || !osd.available,
                 osd.available,
+                &self.custom_icons,
             ),
             OsdKind::Brightness => draw_sun_glyph(painter, icon_pos, 6.0),
         }
@@ -6689,26 +7592,34 @@ impl Hud {
 
     /// Stepper row for the terminal wallpaper transparency (5–100%, 5% steps).
     fn setting_terminal_alpha(&mut self, painter: &Painter, inner: Rect, row: usize) {
-        let y = inner.min.y + row as f32 * 38.0;
+        let card = setting_row_rect(inner, row);
         let value = self.settings.terminal_alpha.clamp(5, 100);
         let enabled = self.settings.terminal_bg_index() >= 2;
+        painter.rect_filled(card, 10.0, SETTINGS_CARD);
+        painter.rect_stroke(card, 10.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
         painter.text(
-            pos2(inner.min.x, y + 15.0),
+            pos2(card.min.x + 18.0, card.min.y + 22.0),
             Align2::LEFT_CENTER,
             tr("壁纸透明度", "WALLPAPER ALPHA"),
-            FontId::monospace(10.0),
+            FontId::proportional(13.5),
             if enabled { THEME.text } else { THEME.muted },
         );
         painter.text(
-            pos2(inner.min.x + 106.0, y + 15.0),
+            pos2(card.min.x + 18.0, card.min.y + 42.0),
             Align2::LEFT_CENTER,
-            tr("磨砂 / 壁纸", "FROST / WALLPAPER"),
-            FontId::monospace(7.5),
+            tr(
+                "磨砂 / 壁纸终端的背景不透明度",
+                "Background opacity of frosted / wallpaper terminals",
+            ),
+            FontId::proportional(10.5),
             THEME.muted,
         );
-        let minus = Rect::from_min_size(pos2(inner.max.x - 154.0, y + 3.0), vec2(24.0, 24.0));
-        let bar = Rect::from_min_size(pos2(minus.max.x + 5.0, y + 3.0), vec2(96.0, 24.0));
-        let plus = Rect::from_min_size(pos2(bar.max.x + 5.0, y + 3.0), vec2(24.0, 24.0));
+        let minus =
+            Rect::from_center_size(pos2(card.max.x - 236.0, card.center().y), vec2(32.0, 32.0));
+        let bar =
+            Rect::from_center_size(pos2(card.max.x - 146.0, card.center().y), vec2(112.0, 14.0));
+        let plus =
+            Rect::from_center_size(pos2(card.max.x - 56.0, card.center().y), vec2(32.0, 32.0));
         let down = value.saturating_sub(5).max(5);
         let up = (value + 5).min(100);
         for (rect, glyph, target, usable) in [
@@ -6718,16 +7629,16 @@ impl Hud {
             let hovered = self.cursor.is_some_and(|cursor| rect.contains(cursor));
             painter.rect_filled(
                 rect,
-                4.0,
+                8.0,
                 if hovered && usable {
-                    THEME.accent_dim
+                    THEME.accent
                 } else {
-                    THEME.panel
+                    Color32::from_rgb(11, 28, 22)
                 },
             );
             painter.rect_stroke(
                 rect,
-                4.0,
+                8.0,
                 Stroke::new(
                     1.0,
                     if hovered && usable {
@@ -6742,15 +7653,21 @@ impl Hud {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 glyph,
-                FontId::monospace(11.0),
-                if usable { THEME.accent } else { THEME.muted },
+                FontId::proportional(16.0),
+                if hovered && usable {
+                    Color32::from_rgb(3, 12, 8)
+                } else if usable {
+                    THEME.accent
+                } else {
+                    THEME.muted
+                },
             );
             if usable {
                 self.settings_hits
                     .push((SettingAction::TerminalAlpha(target), rect));
             }
         }
-        painter.rect_filled(bar, 4.0, THEME.panel);
+        painter.rect_filled(bar, 7.0, Color32::from_rgb(4, 10, 8));
         let fill = Rect::from_min_max(
             pos2(bar.min.x + 2.0, bar.min.y + 2.0),
             pos2(
@@ -6758,13 +7675,13 @@ impl Hud {
                 bar.max.y - 2.0,
             ),
         );
-        painter.rect_filled(fill, 2.0, THEME.accent_dim);
-        painter.rect_stroke(bar, 4.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
+        painter.rect_filled(fill, 5.0, if enabled { THEME.accent } else { THEME.muted });
+        painter.rect_stroke(bar, 7.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
         painter.text(
-            bar.center(),
+            pos2(bar.center().x, bar.min.y - 10.0),
             Align2::CENTER_CENTER,
             format!("{value}%"),
-            FontId::monospace(9.0),
+            FontId::proportional(10.5),
             if enabled { THEME.accent } else { THEME.muted },
         );
     }
@@ -6777,65 +7694,298 @@ impl Hud {
         label: &str,
         options: &[(&str, bool, SettingAction)],
     ) {
-        let y = inner.min.y + row as f32 * 38.0;
+        let card = setting_row_rect(inner, row);
+        painter.rect_filled(card, 10.0, SETTINGS_CARD);
+        painter.rect_stroke(card, 10.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
         painter.text(
-            pos2(inner.min.x, y + 15.0),
+            pos2(card.min.x + 18.0, card.min.y + 22.0),
             Align2::LEFT_CENTER,
             label,
-            FontId::monospace(10.0),
+            FontId::proportional(13.5),
             THEME.text,
         );
+        let compact = card.width() < 690.0;
+        let hint = setting_hint(label);
+        if !hint.is_empty() && !compact {
+            painter.text(
+                pos2(card.min.x + 18.0, card.min.y + 42.0),
+                Align2::LEFT_CENTER,
+                hint,
+                FontId::proportional(10.5),
+                THEME.muted,
+            );
+        }
+        // Pair of ON/OFF choices renders as a normal desktop toggle switch.
+        if options.len() == 2 && is_toggle_option(options[0].0) && is_toggle_option(options[1].0) {
+            let on_index = options
+                .iter()
+                .position(|(text, _, _)| matches!(*text, "开" | "ON"))
+                .unwrap_or(0);
+            let off_index = 1 - on_index;
+            let on = options[on_index].1;
+            let target = if on {
+                options[off_index].2
+            } else {
+                options[on_index].2
+            };
+            let switch =
+                Rect::from_center_size(pos2(card.max.x - 44.0, card.center().y), vec2(48.0, 26.0));
+            let hovered = self
+                .cursor
+                .is_some_and(|cursor| switch.expand(6.0).contains(cursor));
+            let track = if on {
+                if hovered {
+                    THEME.accent
+                } else {
+                    THEME.accent_dim
+                }
+            } else if hovered {
+                Color32::from_rgb(28, 46, 39)
+            } else {
+                Color32::from_rgb(18, 32, 26)
+            };
+            painter.rect_filled(switch, 13.0, track);
+            painter.rect_stroke(
+                switch,
+                13.0,
+                Stroke::new(
+                    1.0,
+                    if on {
+                        THEME.accent
+                    } else if hovered {
+                        THEME.accent_dim
+                    } else {
+                        THEME.line
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            let knob_x = if on {
+                switch.max.x - 13.0
+            } else {
+                switch.min.x + 13.0
+            };
+            painter.circle_filled(
+                pos2(knob_x, switch.center().y),
+                9.0,
+                if on {
+                    Color32::from_rgb(4, 14, 9)
+                } else {
+                    THEME.muted
+                },
+            );
+            self.settings_hits.push((target, switch.expand(6.0)));
+            return;
+        }
+        let (char_width, padding, min_width, gap, min_left) = if compact {
+            (10.8, 16.0, 48.0, 4.0, 150.0)
+        } else {
+            (12.5, 28.0, 62.0, 6.0, 250.0)
+        };
         let widths: Vec<f32> = options
             .iter()
-            .map(|(text, _, _)| (text.chars().count() as f32 * 9.0 + 20.0).max(48.0))
+            .map(|(text, _, _)| (text.chars().count() as f32 * char_width + padding).max(min_width))
             .collect();
-        let total = widths.iter().sum::<f32>() + options.len().saturating_sub(1) as f32 * 6.0;
-        let mut x = (inner.max.x - total).max(inner.min.x + 110.0);
+        let total = widths.iter().sum::<f32>() + options.len().saturating_sub(1) as f32 * gap;
+        let mut x = (card.max.x - 18.0 - total).max(card.min.x + min_left);
         for ((text, selected, action), width) in options.iter().zip(widths.iter()) {
-            let cell = Rect::from_min_size(pos2(x, y + 3.0), vec2(*width, 24.0));
+            let cell =
+                Rect::from_center_size(pos2(x + width * 0.5, card.center().y), vec2(*width, 32.0));
             let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
             painter.rect_filled(
                 cell,
-                4.0,
+                8.0,
                 if *selected {
-                    THEME.accent_dim
+                    THEME.accent
                 } else if hovered {
-                    THEME.panel_alt
+                    Color32::from_rgb(18, 40, 32)
                 } else {
-                    THEME.panel
+                    Color32::from_rgb(11, 28, 22)
                 },
             );
             painter.rect_stroke(
                 cell,
-                4.0,
-                Stroke::new(1.0, if *selected { THEME.accent } else { THEME.line }),
+                8.0,
+                Stroke::new(
+                    1.0,
+                    if *selected {
+                        THEME.accent
+                    } else if hovered {
+                        THEME.accent_dim
+                    } else {
+                        THEME.line
+                    },
+                ),
                 StrokeKind::Inside,
             );
             painter.text(
                 cell.center(),
                 Align2::CENTER_CENTER,
                 *text,
-                FontId::monospace(9.0),
-                if *selected { THEME.accent } else { THEME.text },
+                FontId::proportional(11.5),
+                if *selected {
+                    Color32::from_rgb(3, 12, 8)
+                } else {
+                    THEME.text
+                },
             );
             self.settings_hits.push((*action, cell));
-            x += width + 6.0;
+            x += width + gap;
         }
+    }
+
+    /// Icons tab: grid of component slots with current overrides and clear buttons.
+    fn draw_icon_settings(&mut self, painter: &Painter, content: Rect) {
+        let grid_top = content.min.y + 2.0;
+        let columns = 2usize;
+        let gap = 10.0;
+        let cell_width = (content.width() - gap) / columns as f32;
+        let cell_height = 44.0;
+        let row_gap = 8.0;
+        for (index, slot) in crate::services::icons::SLOTS.iter().enumerate() {
+            let col = index % columns;
+            let row = index / columns;
+            let cell = Rect::from_min_size(
+                pos2(
+                    content.min.x + col as f32 * (cell_width + gap),
+                    grid_top + row as f32 * (cell_height + row_gap),
+                ),
+                vec2(cell_width, cell_height),
+            );
+            let custom = self.settings.icons.get(slot.key).cloned();
+            painter.rect_filled(cell, 8.0, SETTINGS_CARD);
+            let clear = Rect::from_min_size(
+                pos2(cell.max.x - 64.0, cell.center().y - 14.0),
+                vec2(54.0, 28.0),
+            );
+            let pick_rect = if custom.is_some() {
+                Rect::from_min_max(cell.min, pos2(clear.min.x - 4.0, cell.max.y))
+            } else {
+                cell
+            };
+            let hovered = self.cursor.is_some_and(|cursor| pick_rect.contains(cursor));
+            if hovered {
+                painter.rect_filled(cell, 8.0, SETTINGS_CARD_HOVER);
+            }
+            painter.rect_stroke(
+                cell,
+                8.0,
+                Stroke::new(
+                    1.0,
+                    if custom.is_some() || hovered {
+                        THEME.accent_dim
+                    } else {
+                        THEME.line
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            let label = crate::services::icons::label(slot);
+            painter.text(
+                pos2(cell.min.x + 14.0, cell.min.y + 15.0),
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(12.5),
+                THEME.text,
+            );
+            painter.text(
+                pos2(cell.min.x + 14.0, cell.min.y + 32.0),
+                Align2::LEFT_CENTER,
+                format!("icon.{}", slot.key),
+                FontId::proportional(9.5),
+                THEME.muted,
+            );
+            let right = if custom.is_some() {
+                clear.min.x - 8.0
+            } else {
+                cell.max.x - 14.0
+            };
+            let status = match custom.as_deref() {
+                Some(raw) => {
+                    let path = crate::services::icons::resolve(raw);
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| raw.to_string())
+                }
+                None => tr("默认", "DEFAULT").to_string(),
+            };
+            painter.text(
+                pos2(right, cell.center().y),
+                Align2::RIGHT_CENTER,
+                clamp_text(&status, 18),
+                FontId::proportional(10.0),
+                if custom.is_some() {
+                    THEME.accent
+                } else {
+                    THEME.muted
+                },
+            );
+            self.settings_hits
+                .push((SettingAction::IconPick(index as u8), pick_rect));
+            if custom.is_some() {
+                let clear_hovered = self.cursor.is_some_and(|cursor| clear.contains(cursor));
+                painter.rect_filled(
+                    clear,
+                    7.0,
+                    if clear_hovered {
+                        THEME.danger
+                    } else {
+                        Color32::from_rgb(11, 28, 22)
+                    },
+                );
+                painter.rect_stroke(
+                    clear,
+                    7.0,
+                    Stroke::new(
+                        1.0,
+                        if clear_hovered {
+                            THEME.danger
+                        } else {
+                            THEME.line
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                painter.text(
+                    clear.center(),
+                    Align2::CENTER_CENTER,
+                    tr("清除", "CLEAR"),
+                    FontId::proportional(10.0),
+                    if clear_hovered {
+                        Color32::from_rgb(8, 12, 10)
+                    } else {
+                        THEME.muted
+                    },
+                );
+                self.settings_hits
+                    .push((SettingAction::IconClear(index as u8), clear));
+            }
+        }
+        painter.text(
+            pos2(content.min.x + 2.0, content.max.y - 8.0),
+            Align2::LEFT_BOTTOM,
+            tr(
+                "支持 PNG / SVG / JPG / WEBP / BMP / GIF；也可用 blackk-ui --set icon.<名称>=<路径>，图片可放入 ~/.config/blackk-ui/icons/ 后写相对路径。",
+                "PNG / SVG / JPG / WEBP / BMP / GIF; or use blackk-ui --set icon.<slot>=<path>. Relative paths resolve in ~/.config/blackk-ui/.",
+            ),
+            FontId::proportional(10.5),
+            THEME.muted,
+        );
     }
 
     /// Scrollable grid of every application; clicking a cell pins/unpins it.
     fn draw_pinned_grid(&mut self, painter: &Painter, area: Rect) {
         painter.text(
-            pos2(area.min.x, area.min.y + 6.0),
-            Align2::LEFT_TOP,
+            pos2(area.min.x + 2.0, area.min.y + 10.0),
+            Align2::LEFT_CENTER,
             tr("固定应用（点击切换）", "PINNED APPS (CLICK TO TOGGLE)"),
-            FontId::monospace(10.0),
+            FontId::proportional(13.0),
             THEME.text,
         );
-        let grid_top = area.min.y + 22.0;
+        let grid_top = area.min.y + 30.0;
         let columns = 3usize;
-        let row_height = 22.0;
-        let gap = 4.0;
+        let row_height = 32.0;
+        let gap = 8.0;
         let rows = (((area.max.y - grid_top + gap) / (row_height + gap)).floor() as usize).max(1);
         self.pin_rows = rows;
         self.pin_rect = Rect::from_min_max(pos2(area.min.x, grid_top), area.max);
@@ -6844,10 +7994,10 @@ impl Hud {
         self.pin_scroll = self.pin_scroll.min(max_scroll);
         if max_scroll > 0 {
             painter.text(
-                pos2(area.max.x, area.min.y + 6.0),
-                Align2::RIGHT_TOP,
+                pos2(area.max.x, area.min.y + 10.0),
+                Align2::RIGHT_CENTER,
                 format!("{}/{}", self.pin_scroll + 1, max_scroll + 1),
-                FontId::monospace(7.5),
+                FontId::proportional(10.0),
                 THEME.muted,
             );
         }
@@ -6857,7 +8007,7 @@ impl Hud {
             let Some(app) = self.apps.get(index) else {
                 continue;
             };
-            let name = clamp_text(&app.name, if width > 110.0 { 16 } else { 12 });
+            let name = clamp_text(&app.name, if width > 150.0 { 20 } else { 14 });
             let cell = Rect::from_min_size(
                 pos2(
                     area.min.x + (slot % columns) as f32 * (width + gap),
@@ -6869,36 +8019,35 @@ impl Hud {
             let hovered = self.cursor.is_some_and(|cursor| cell.contains(cursor));
             painter.rect_filled(
                 cell,
-                3.0,
+                7.0,
                 if selected {
                     THEME.accent_dim
                 } else if hovered {
-                    THEME.panel_alt
+                    SETTINGS_CARD_HOVER
                 } else {
-                    THEME.panel
+                    SETTINGS_CARD
                 },
             );
             painter.rect_stroke(
                 cell,
-                3.0,
-                Stroke::new(1.0, if selected { THEME.accent } else { THEME.line }),
+                7.0,
+                Stroke::new(
+                    1.0,
+                    if selected {
+                        THEME.accent
+                    } else if hovered {
+                        THEME.accent_dim
+                    } else {
+                        THEME.line
+                    },
+                ),
                 StrokeKind::Inside,
             );
-            if selected {
-                painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(cell.min.x + 2.0, cell.min.y + 2.0),
-                        pos2(cell.min.x + 5.0, cell.max.y - 2.0),
-                    ),
-                    0.0,
-                    THEME.accent,
-                );
-            }
             painter.text(
-                pos2(cell.min.x + 8.0, cell.center().y),
+                pos2(cell.min.x + 12.0, cell.center().y),
                 Align2::LEFT_CENTER,
                 name,
-                FontId::monospace(8.5),
+                FontId::proportional(11.5),
                 if selected { THEME.accent } else { THEME.text },
             );
             self.settings_hits.push((SettingAction::Pin(index), cell));
@@ -6951,7 +8100,7 @@ impl Hud {
         painter.text(
             pos2(28.0, 50.0),
             Align2::LEFT_CENTER,
-            "SECURE SESSION // DRM/KMS",
+            tr("安全会话", "SECURE SESSION"),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -7006,9 +8155,9 @@ impl Hud {
             pos2(rect.center().x, rect.min.y + 54.0),
             Align2::CENTER_CENTER,
             if self.lock.login {
-                tr("系 统 登 录 // LOGIN", "SYSTEM LOGIN")
+                tr("系统登录", "SYSTEM LOGIN")
             } else {
-                tr("会 话 已 锁 定 // LOCKED", "SESSION LOCKED")
+                tr("会话已锁定", "SESSION LOCKED")
             },
             FontId::monospace(12.0),
             THEME.accent,
@@ -7058,7 +8207,7 @@ impl Hud {
         painter.text(
             pos2(user_field.min.x + 10.0, user_field.center().y),
             Align2::LEFT_CENTER,
-            "USR",
+            tr("用户", "USR"),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -7115,7 +8264,7 @@ impl Hud {
         painter.text(
             pos2(field.min.x + 10.0, field.center().y),
             Align2::LEFT_CENTER,
-            "PWD",
+            tr("密码", "PWD"),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -7161,7 +8310,7 @@ impl Hud {
         painter.text(
             pos2(chip_x, chip_y + 10.0),
             Align2::LEFT_CENTER,
-            "USERS",
+            tr("用户", "USERS"),
             FontId::monospace(7.5),
             THEME.muted,
         );
@@ -7222,7 +8371,7 @@ impl Hud {
             painter.text(
                 pos2(rect.center().x, status_y),
                 Align2::CENTER_CENTER,
-                "VERIFYING // PAM",
+                tr("验证中", "VERIFYING"),
                 FontId::monospace(9.5),
                 THEME.warn,
             );
@@ -7292,6 +8441,28 @@ impl Hud {
                 .unwrap_or_default(),
         );
         self.windows_cache = infos.clone();
+        // Drop stale per-window state before the empty-window early return,
+        // otherwise closed windows keep their app mapping and clicking the
+        // pinned launcher later "focuses" a window that no longer exists.
+        let live_ids: Vec<u64> = infos.iter().map(|info| info.id).collect();
+        self.wl_textures.retain(|id, _| live_ids.contains(id));
+        self.win_states.retain(|id, _| live_ids.contains(id));
+        self.window_apps.retain(|id, _| live_ids.contains(id));
+        self.synced_windows.retain(|id| live_ids.contains(id));
+        self.recent_windows.retain(|id| live_ids.contains(id));
+        if self
+            .wl_focus
+            .is_some_and(|focus| !live_ids.contains(&focus))
+        {
+            self.wl_focus = None;
+        }
+        if self
+            .drag
+            .as_ref()
+            .is_some_and(|drag| !live_ids.contains(&drag.id))
+        {
+            self.drag = None;
+        }
         let tiles: Vec<_> = infos
             .iter()
             .filter(|info| info.overlay.is_none())
@@ -7299,7 +8470,12 @@ impl Hud {
             .collect();
         if tiles.is_empty() {
             self.wl_rects.clear();
-            self.wl_layout.clear();
+            if !self.wl_layout.is_empty() {
+                self.wl_layout.clear();
+                if let Some(wayland) = self.wayland.as_ref() {
+                    wayland.set_layout(Vec::new());
+                }
+            }
             self.win_frames.clear();
             self.minimized_strip.clear();
             self.drag = None;
@@ -7634,7 +8810,7 @@ impl Hud {
             ];
             for (rect, kind) in buttons {
                 let hovered = self.cursor.is_some_and(|cursor| rect.contains(cursor));
-                draw_win_glyph(painter, rect, kind, hovered);
+                draw_win_glyph(painter, rect, kind, hovered, &self.custom_icons);
             }
 
             let slot = Rect::from_min_max(
@@ -7827,25 +9003,6 @@ impl Hud {
                 resize_x11_client(width, height);
             }
         }
-        let live_ids: Vec<u64> = infos.iter().map(|info| info.id).collect();
-        self.wl_textures.retain(|id, _| live_ids.contains(id));
-        self.win_states.retain(|id, _| live_ids.contains(id));
-        self.window_apps.retain(|id, _| live_ids.contains(id));
-        self.synced_windows.retain(|id| live_ids.contains(id));
-        self.recent_windows.retain(|id| live_ids.contains(id));
-        if self
-            .wl_focus
-            .is_some_and(|focus| !live_ids.contains(&focus))
-        {
-            self.wl_focus = None;
-        }
-        if self
-            .drag
-            .as_ref()
-            .is_some_and(|drag| !live_ids.contains(&drag.id))
-        {
-            self.drag = None;
-        }
         // Overlays come first so pointer hit-testing prefers them.
         let mut layout = overlay_layout;
         layout.extend(tile_layout);
@@ -7904,6 +9061,7 @@ impl Hud {
             );
             self.wl_textures
                 .insert(info.id, (info.version, corner, texture));
+            self.wl_frame_at = self.last_time;
         }
         self.wl_textures
             .get(&info.id)
@@ -7947,7 +9105,20 @@ impl Hud {
 
     /// Frame budget for the current state, driven by the settings panel.
     pub fn frame_budget(&self) -> Duration {
-        self.settings.frame_budget(self.busy())
+        // While the user is interacting (or menus/windows are live) render at
+        // the configured active rate. Once everything has been idle briefly,
+        // drop ambient animations (cursor glow, pulses, graphs) to a low pace
+        // so a software-rendered desktop does not burn a CPU core doing
+        // nothing; the next pointer/key event instantly restores full speed.
+        let idle_for = self.last_time - self.last_activity;
+        let fps = if self.busy() || idle_for < 1.2 {
+            self.settings.fps_cap.max(15)
+        } else if idle_for < 8.0 {
+            self.settings.idle_fps.clamp(2, 4)
+        } else {
+            1
+        };
+        Duration::from_millis((1000 / fps) as u64)
     }
 
     /// Effective interface scale for a physical framebuffer size.
@@ -7958,15 +9129,7 @@ impl Hud {
     /// True while something on screen needs a fast refresh (menus, dragging,
     /// or live application windows). The idle desktop can drop to a lower rate.
     pub fn busy(&self) -> bool {
-        self.start_open
-            || self.context_open
-            || self.settings_open
-            || self.tray_open
-            || self.wifi_open
-            || self.notif_open
-            || self.power_open
-            || self.calendar_open
-            || self.switcher.is_some()
+        self.switcher.is_some()
             || self.region_select.is_some()
             || self.osd.is_some()
             || !self.toasts.is_empty()
@@ -7974,10 +9137,8 @@ impl Hud {
             || self.icon_drag.is_some()
             || self.tray_drag.is_some()
             || !self.pressed.is_empty()
-            || self
-                .wayland
-                .as_ref()
-                .is_some_and(|wayland| wayland.has_windows())
+            || self.last_time - self.wl_frame_at < 0.4
+            || self.last_time - self.term_frame_at < 0.4
     }
 
     fn lock_session(&mut self) {
@@ -7997,6 +9158,8 @@ impl Hud {
         self.switcher = None;
         self.region_select = None;
         self.tray_drag = None;
+        self.terminal_selecting = false;
+        self.close_tray_menu();
         self.osd = None;
         self.toasts.clear();
         self.drag = None;
@@ -8016,10 +9179,15 @@ impl Hud {
         self.lock.pending = None;
         self.lock_since = self.last_time;
         self.flush_input();
-        self.notify("SESSION", tr("桌面已锁定", "Desktop locked"), THEME.cyan);
+        self.notify(
+            tr("会话", "SESSION"),
+            tr("桌面已锁定", "Desktop locked"),
+            THEME.cyan,
+        );
     }
 
     fn unlock_session(&mut self) {
+        self.terminal_selecting = false;
         self.lock.active = false;
         self.lock.login = false;
         self.lock.focus = LockField::Password;
@@ -8074,13 +9242,19 @@ impl Hud {
                 if same {
                     self.unlock_session();
                 } else {
+                    if let Some(previous) = auth::session_user()
+                        && previous.name != user
+                    {
+                        auth::stop_user_manager();
+                        auth::terminate_user(&previous.name);
+                    }
                     match auth::switch_session(&user) {
                         Ok(record) => {
                             auth::set_session_user(Some(record.clone()));
                             self.apply_session_user(&record);
                             self.unlock_session();
                             self.notify(
-                                "SESSION",
+                                tr("会话", "SESSION"),
                                 &pick(
                                     format!("已登录为 {}", record.name),
                                     format!("Signed in as {}", record.name),
@@ -8109,17 +9283,92 @@ impl Hud {
         }
     }
 
+    /// Ends the current desktop session, kills its processes and returns to
+    /// the fresh system login screen.
+    fn logout_session(&mut self) {
+        let previous = auth::session_user().map(|user| user.name);
+        if let Some(name) = previous.as_deref() {
+            auth::terminate_user(name);
+        }
+        auth::clear_session();
+        if let Some(wayland) = self.wayland.as_ref() {
+            for info in wayland.window_infos() {
+                wayland.close_window(info.id);
+            }
+            wayland.set_layout(Vec::new());
+        }
+        self.windows_cache.clear();
+        self.wl_textures.clear();
+        self.wl_focus = None;
+        self.wl_mods = 0;
+        self.wl_rects.clear();
+        self.wl_layout.clear();
+        self.win_states.clear();
+        self.win_frames.clear();
+        self.window_apps.clear();
+        self.pending_apps.clear();
+        self.recent_windows.clear();
+        self.synced_windows.clear();
+        self.minimized_strip.clear();
+        self.drag = None;
+        self.titlebar_click = None;
+        self.icon_drag = None;
+        self.terminal = None;
+        self.terminal_selecting = false;
+        self.notifications.clear();
+        self.notif_unread = 0;
+        self.toasts.clear();
+        self.osd = None;
+        self.files.clear();
+        self.files_dir = home_dir();
+        self.files_at = -10.0;
+        self.wallpaper_path = None;
+        self.wallpaper = None;
+        self.wallpapers.clear();
+        self.wallpaper_thumbs.clear();
+        self.wallpaper_picker = None;
+        self.settings = Settings::load();
+        self.sync_input_config();
+        self.settings_open = false;
+        self.start_open = false;
+        self.context_open = false;
+        self.tray_open = false;
+        self.power_open = false;
+        self.power_confirm = None;
+        self.map_open = false;
+        self.tm_open = false;
+        self.wifi_open = false;
+        self.wifi_target = None;
+        self.wifi_password.clear();
+        self.notif_open = false;
+        self.calendar_open = false;
+        self.switcher = None;
+        self.region_select = None;
+        self.tray_drag = None;
+        self.close_tray_menu();
+        self.pressed.clear();
+        self.pointer_down = false;
+        self.terminal_selecting = false;
+        self.mod_shift = false;
+        self.mod_ctrl = false;
+        self.mod_alt = false;
+        self.alt_down = false;
+        self.super_down = false;
+        self.lock = LockScreen::new(true, auth::default_login_user());
+        self.lock_since = self.last_time;
+        self.last_activity = self.last_time;
+        self.audio.refresh();
+        self.flush_input();
+    }
+
     /// Switches the desktop UI, preferences and child credentials to `user`.
     fn apply_session_user(&mut self, user: &auth::UserRecord) {
         // Settings, app discovery, home folders and spawned shells all read
         // these variables, so point the process environment at the account.
-        unsafe {
-            std::env::set_var("HOME", &user.home);
-            std::env::set_var("USER", &user.name);
-            std::env::set_var("LOGNAME", &user.name);
-            std::env::set_var("SHELL", &user.shell);
-        }
+        crate::services::apps::configure_session_environment(user);
+        crate::services::apps::ensure_user_dirs();
         self.settings = Settings::load();
+        self.sync_input_config();
         theme::set_accent(theme::accent_rgb(&self.settings.accent));
         self.cursor_style = match self.settings.cursor_style.as_str() {
             "白色" => CursorStyle::White,
@@ -8158,6 +9407,23 @@ impl Hud {
         self.toasts.clear();
         self.osd = None;
         self.last_activity = self.last_time;
+        crate::services::apps::run_autostart();
+        static PREFLIGHT_WARNED: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !PREFLIGHT_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let missing = crate::services::apps::missing_runtime_tools();
+            if !missing.is_empty() {
+                let list = missing.join(", ");
+                self.notify(
+                    tr("依赖缺失", "MISSING TOOLS"),
+                    &pick(
+                        format!("缺少：{list}（图形应用/OBS/截图可能不可用）"),
+                        format!("Missing: {list} (GUI apps/OBS/capture may not work)"),
+                    ),
+                    THEME.warn,
+                );
+            }
+        }
     }
 
     /// Drains D-Bus notifications from applications into the message centre.
@@ -8168,7 +9434,7 @@ impl Hud {
         }
         for event in events {
             let title = match (event.app_name.trim(), event.summary.trim()) {
-                ("", "") => String::from("NOTIFY"),
+                ("", "") => tr("通知", "NOTIFY").to_string(),
                 ("", summary) => summary.to_string(),
                 (app, "") => app.to_string(),
                 (app, summary) => format!("{app} // {summary}"),
@@ -8200,7 +9466,7 @@ impl Hud {
                     format!("电量仅剩 {}%，请连接电源", battery.percent),
                     format!("Battery at {}% — connect a charger", battery.percent),
                 );
-                self.notify("POWER", &body, THEME.danger);
+                self.notify(tr("电源", "POWER"), &body, THEME.danger);
             }
         } else if battery.charging() || battery.percent > 20 {
             self.low_battery_warned = false;
@@ -8431,7 +9697,7 @@ impl Hud {
                 format!("窗口已移至工作区 {}", target + 1),
                 format!("Window moved to workspace {}", target + 1),
             );
-            self.notify("WORKSPACE", &body, THEME.accent_dim);
+            self.notify(tr("工作区", "WORKSPACE"), &body, THEME.accent_dim);
         }
     }
 
@@ -8668,10 +9934,13 @@ impl Hud {
     }
 
     fn apply_setting(&mut self, action: SettingAction) {
+        if !matches!(action, SettingAction::ResetDefaults) {
+            self.settings_reset_armed = false;
+        }
         match action {
             SettingAction::Tab(index) => {
                 self.settings_tab = index.min(SETTINGS_TABS.len() - 1);
-                if self.settings_tab == SETTINGS_TABS.len() - 1 {
+                if SETTINGS_TABS.get(self.settings_tab) == Some(&"外观") {
                     self.refresh_wallpapers();
                 }
                 return;
@@ -8730,7 +9999,25 @@ impl Hud {
                 self.wallpaper_picker = None;
             }
             SettingAction::WallpaperPick => {
-                self.wallpaper_picker = Some(WallpaperPicker::new(home_dir()));
+                self.wallpaper_picker = Some(WallpaperPicker::new(home_dir(), None));
+            }
+            SettingAction::IconPick(index) => {
+                let Some(slot) = crate::services::icons::SLOTS.get(index as usize) else {
+                    return;
+                };
+                let icons_dir = crate::services::icons::config_dir().join("icons");
+                let dir = if icons_dir.is_dir() {
+                    icons_dir
+                } else {
+                    home_dir()
+                };
+                self.wallpaper_picker = Some(WallpaperPicker::new(dir, Some(slot.key.to_string())));
+                return;
+            }
+            SettingAction::IconClear(index) => {
+                if let Some(slot) = crate::services::icons::SLOTS.get(index as usize) {
+                    self.settings.icons.remove(slot.key);
+                }
             }
             SettingAction::Keyboard(on) => {
                 self.settings.keyboard = on;
@@ -8764,14 +10051,53 @@ impl Hud {
             SettingAction::WindowEffects(on) => self.settings.window_effects = on,
             SettingAction::CursorAnimation(on) => self.settings.cursor_animation = on,
             SettingAction::AutoLock(index) => self.settings.set_auto_lock_index(index),
-            SettingAction::NightLight(on) => self.settings.night_light = on,
+            SettingAction::PointerSpeed(index) => self.settings.set_pointer_speed_index(index),
+            SettingAction::TouchpadScroll(on) => self.settings.touchpad_scroll = on,
+            SettingAction::TouchpadNatural(on) => self.settings.touchpad_natural = on,
+            SettingAction::TouchpadTap(on) => self.settings.touchpad_tap = on,
+            SettingAction::ResetDefaults => {
+                if !self.settings_reset_armed {
+                    self.settings_reset_armed = true;
+                    return;
+                }
+                self.settings_reset_armed = false;
+                self.settings = Settings::default();
+                theme::set_accent(theme::accent_rgb(&self.settings.accent));
+                self.cursor_style = CursorStyle::Accent;
+                self.sound = Sound::new(
+                    self.settings.sound,
+                    SoundPack::from_settings(&self.settings.sound_pack),
+                );
+                self.wallpaper_path = None;
+                self.wallpaper = None;
+                self.wallpaper_thumbs.clear();
+                self.keyboard_hits.clear();
+                self.dock = default_dock(&self.apps);
+                self.active_workspace = 0;
+                self.refresh_wallpapers();
+                self.notify(
+                    tr("设置", "SETTINGS"),
+                    tr("已恢复默认设置", "Settings restored to defaults"),
+                    THEME.accent,
+                );
+            }
             SettingAction::SoundPack(index) => {
                 self.settings.set_sound_pack_index(index);
                 self.sound
                     .set_pack(SoundPack::from_settings(&self.settings.sound_pack));
             }
         }
+        self.sync_input_config();
         self.settings.save();
+    }
+
+    /// Pushes pointer/touchpad options to the evdev input threads.
+    fn sync_input_config(&self) {
+        self.input.set_config(crate::services::input::InputConfig {
+            touchpad_scroll: self.settings.touchpad_scroll,
+            touchpad_natural: self.settings.touchpad_natural,
+            touchpad_tap: self.settings.touchpad_tap,
+        });
     }
 
     /// Picks the mouse cursor shape for whatever is under the pointer.
@@ -8849,10 +10175,26 @@ impl Hud {
                 CursorKind::Arrow
             };
         }
+        if self.tray_menu_open {
+            return if self
+                .tray_menu_hits
+                .iter()
+                .any(|(_, rect)| rect.contains(cursor))
+            {
+                CursorKind::Hand
+            } else {
+                CursorKind::Arrow
+            };
+        }
         if self.tray_open {
             let over = self.tray_mute.contains(cursor)
+                || self.tray_sink.contains(cursor)
                 || self.tray_volume_slider.contains(cursor)
-                || self.tray_brightness_slider.contains(cursor);
+                || self.tray_brightness_slider.contains(cursor)
+                || self
+                    .tray_item_hits
+                    .iter()
+                    .any(|(_, rect)| rect.contains(cursor));
             if over {
                 return CursorKind::Hand;
             }
@@ -8926,13 +10268,13 @@ impl Hud {
                 || bar.clock.contains(cursor)
                 || bar.workspaces.iter().any(|(_, rect)| rect.contains(cursor))
                 || bar.settings.contains(cursor)
-                || bar.lock.contains(cursor)
                 || bar.tray.contains(cursor)
                 || bar.wifi.contains(cursor)
                 || bar.bell.contains(cursor)
                 || bar.pinned.iter().any(|(_, rect)| rect.contains(cursor))
                 || bar.tasks.iter().any(|(_, rect)| rect.contains(cursor))
-                || bar.tray_apps.iter().any(|(_, rect)| rect.contains(cursor));
+                || bar.tray_apps.iter().any(|(_, rect)| rect.contains(cursor))
+                || bar.sni_items.iter().any(|(_, rect)| rect.contains(cursor));
             return if over_button {
                 CursorKind::Hand
             } else {
@@ -9126,22 +10468,6 @@ fn cover_uv(size: egui::Vec2, target: Rect) -> Rect {
     }
 }
 
-/// Bracket corners plus a faint outline, used for "add" tiles.
-fn bracket_frame(painter: &Painter, rect: Rect, color: Color32) {
-    let len = 7.0;
-    let stroke = Stroke::new(1.0, color);
-    for (corner, dx, dy) in [
-        (rect.left_top(), vec2(len, 0.0), vec2(0.0, len)),
-        (rect.right_top(), vec2(-len, 0.0), vec2(0.0, len)),
-        (rect.left_bottom(), vec2(len, 0.0), vec2(0.0, -len)),
-        (rect.right_bottom(), vec2(-len, 0.0), vec2(0.0, -len)),
-    ] {
-        painter.line_segment([corner, corner + dx], stroke);
-        painter.line_segment([corner, corner + dy], stroke);
-    }
-    painter.rect_stroke(rect, 4.0, Stroke::new(1.0, THEME.line), StrokeKind::Inside);
-}
-
 fn draw_window_frame(painter: &Painter, width: f32, height: f32) {
     let rect = Rect::from_min_max(pos2(5.0, 5.0), pos2(width - 5.0, height - 5.0));
     painter.rect_stroke(
@@ -9165,6 +10491,7 @@ fn draw_window_frame(painter: &Painter, width: f32, height: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_topbar(
     painter: &Painter,
     width: f32,
@@ -9172,7 +10499,7 @@ fn draw_topbar(
     fps: f32,
     workspace: usize,
     dnd: bool,
-    night_light: bool,
+    custom_icons: &CustomIcons,
 ) {
     let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 56.0));
     painter.rect_filled(rect, 0.0, Color32::BLACK);
@@ -9181,18 +10508,21 @@ fn draw_topbar(
         Stroke::new(1.0, THEME.line),
     );
 
-    painter.text(
-        pos2(24.0, 28.0),
-        Align2::LEFT_CENTER,
-        "BLACK//K",
-        FontId::monospace(18.0),
-        THEME.accent,
-    );
+    let brand_area = Rect::from_min_size(pos2(24.0, 14.0), vec2(100.0, 28.0));
+    if !draw_custom_icon(painter, custom_icons, "brand", brand_area) {
+        painter.text(
+            pos2(24.0, 28.0),
+            Align2::LEFT_CENTER,
+            "BLACK//K",
+            FontId::monospace(18.0),
+            THEME.accent,
+        );
+    }
     painter.circle_filled(pos2(133.0, 28.0), 2.2, THEME.accent);
     painter.text(
         pos2(143.0, 28.0),
         Align2::LEFT_CENTER,
-        "SESSION 01",
+        tr("会话 01", "SESSION 01"),
         FontId::monospace(10.0),
         THEME.muted,
     );
@@ -9200,17 +10530,22 @@ fn draw_topbar(
         .map(|user| user.name)
         .unwrap_or_else(auth::current_user);
     let initial = user.chars().next().unwrap_or('k').to_ascii_lowercase();
-    let mut status = format!(
-        "{initial}@{}   ·   DRM/KMS   ·   TTY1   ·   WS {}/{}",
-        metrics.host,
-        workspace + 1,
-        WORKSPACES
+    let mut status = pick(
+        format!(
+            "{initial}@{}   ·   DRM/KMS   ·   TTY1   ·   工作区 {}/{}",
+            metrics.host,
+            workspace + 1,
+            WORKSPACES
+        ),
+        format!(
+            "{initial}@{}   ·   DRM/KMS   ·   TTY1   ·   WS {}/{}",
+            metrics.host,
+            workspace + 1,
+            WORKSPACES
+        ),
     );
     if dnd {
-        status.push_str("   ·   DND");
-    }
-    if night_light {
-        status.push_str("   ·   NIGHT");
+        status.push_str(tr("   ·   免打扰", "   ·   DND"));
     }
     painter.text(
         pos2(258.0, 28.0),
@@ -9259,10 +10594,43 @@ fn draw_topbar(
     );
 }
 
+/// Draws `texture` scaled to fit inside `rect`, preserving aspect ratio.
+fn draw_texture_fit(painter: &Painter, texture: &TextureHandle, rect: Rect) {
+    let size = texture.resolution_vec2();
+    if size.x <= 0.0 || size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+    let target = Rect::from_center_size(rect.center(), size * scale);
+    painter.image(
+        texture.id(),
+        target,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
+
+/// Draws a user-supplied component icon when `slot` has an override.
+fn draw_custom_icon(painter: &Painter, icons: &CustomIcons, slot: &str, rect: Rect) -> bool {
+    let Some(texture) = icons.get(slot) else {
+        return false;
+    };
+    draw_texture_fit(painter, texture, rect);
+    true
+}
+
 /// Paints the show-desktop glyph used by both bar orientations.
-fn draw_show_desktop_glyph(painter: &Painter, rect: Rect, cursor: Option<Pos2>) {
+fn draw_show_desktop_glyph(
+    painter: &Painter,
+    rect: Rect,
+    cursor: Option<Pos2>,
+    custom_icons: &CustomIcons,
+) {
     if cursor.is_some_and(|cursor| rect.contains(cursor)) {
         painter.rect_filled(rect, 3.0, THEME.panel_alt);
+    }
+    if draw_custom_icon(painter, custom_icons, "show_desktop", rect.shrink(1.0)) {
+        return;
     }
     let inner = rect.shrink(4.0);
     painter.rect_stroke(
@@ -9385,6 +10753,7 @@ fn draw_app_icon(
     index: usize,
     apps: &[AppEntry],
     icons: &[Option<TextureHandle>],
+    custom_icons: &CustomIcons,
 ) {
     let side = area.width().min(area.height());
     let icon = Rect::from_center_size(area.center(), vec2(side, side));
@@ -9399,7 +10768,7 @@ fn draw_app_icon(
         }
         None => {
             let color = apps.get(index).map(|_| THEME.accent).unwrap_or(THEME.muted);
-            draw_generic_window_icon(painter, icon, color);
+            draw_generic_window_icon(painter, icon, color, custom_icons);
         }
     }
 }
@@ -9424,7 +10793,15 @@ fn match_window_app(info: &WindowInfo, apps: &[AppEntry]) -> Option<usize> {
 
 /// Generic application-window glyph (outline + title bar + prompt) used when
 /// no themed icon can be loaded, so status bars never fall back to text.
-fn draw_generic_window_icon(painter: &Painter, area: Rect, color: Color32) {
+fn draw_generic_window_icon(
+    painter: &Painter,
+    area: Rect,
+    color: Color32,
+    custom_icons: &CustomIcons,
+) {
+    if draw_custom_icon(painter, custom_icons, "window", area) {
+        return;
+    }
     let side = area.width().min(area.height());
     let rect = Rect::from_center_size(area.center(), vec2(side, side)).shrink(side * 0.14);
     let radius = (side * 0.08).max(1.0);
@@ -9463,6 +10840,7 @@ fn draw_statusbar_h(
     rect: Rect,
     metrics: &MetricsSnapshot,
     logo: Option<&TextureHandle>,
+    custom_icons: &CustomIcons,
     apps: &[AppEntry],
     icons: &[Option<TextureHandle>],
     pinned: &[usize],
@@ -9477,6 +10855,8 @@ fn draw_statusbar_h(
     net: &NetState,
     dnd: bool,
     active_workspace: usize,
+    tray_items: &[TrayItem],
+    tray_textures: &HashMap<String, (u64, Option<TextureHandle>)>,
 ) -> StatusBarHits {
     let mut hits = StatusBarHits::default();
     painter.rect_filled(rect, 9.0, Color32::BLACK);
@@ -9499,21 +10879,23 @@ fn draw_statusbar_h(
     // Start button (logo); kept clickable even when the texture is missing.
     let start = Rect::from_min_size(pos2(x, mid_y - cell * 0.5), vec2(cell, cell));
     hits.start = start;
-    if let Some(texture) = logo {
-        painter.image(
-            texture.id(),
-            start,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else {
-        painter.text(
-            start.center(),
-            Align2::CENTER_CENTER,
-            "K",
-            FontId::monospace(cell * 0.6),
-            THEME.accent,
-        );
+    if !draw_custom_icon(painter, custom_icons, "logo", start) {
+        if let Some(texture) = logo {
+            painter.image(
+                texture.id(),
+                start,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.text(
+                start.center(),
+                Align2::CENTER_CENTER,
+                "K",
+                FontId::monospace(cell * 0.6),
+                THEME.accent,
+            );
+        }
     }
     if cursor.is_some_and(|cursor| start.expand(2.0).contains(cursor)) {
         painter.rect_stroke(
@@ -9527,7 +10909,7 @@ fn draw_statusbar_h(
 
     // Show-desktop button.
     let show = Rect::from_min_size(pos2(x, mid_y - cell * 0.5), vec2(cell, cell));
-    draw_show_desktop_glyph(painter, show, cursor);
+    draw_show_desktop_glyph(painter, show, cursor, custom_icons);
     hits.show_desktop = show;
     x = show.max.x + 6.0;
 
@@ -9590,7 +10972,7 @@ fn draw_statusbar_h(
         if cursor.is_some_and(|cursor| icon.expand(1.0).contains(cursor)) {
             painter.rect_filled(icon.expand(1.0), 3.0, THEME.panel_alt);
         }
-        draw_app_icon(painter, icon, index, apps, icons);
+        draw_app_icon(painter, icon, index, apps, icons, custom_icons);
         // A running instance is shown by a bar under the pinned icon instead
         // of a second task button.
         if running.contains(&index) {
@@ -9651,11 +11033,12 @@ fn draw_statusbar_h(
         let side = button.height() - 4.0;
         let icon = Rect::from_center_size(button.center(), vec2(side, side));
         match mapped {
-            Some(index) => draw_app_icon(painter, icon, index, apps, icons),
+            Some(index) => draw_app_icon(painter, icon, index, apps, icons, custom_icons),
             None => draw_generic_window_icon(
                 painter,
                 icon,
                 if minimized { THEME.muted } else { THEME.accent },
+                custom_icons,
             ),
         }
         hits.tasks.push((info.id, button));
@@ -9669,7 +11052,7 @@ fn draw_statusbar_h(
     if power_hovered {
         painter.rect_filled(power, 3.0, THEME.panel_alt);
     }
-    draw_power_glyph(painter, power, power_hovered);
+    draw_power_glyph(painter, power, power_hovered, custom_icons);
     hits.power = power.expand(2.0);
 
     // Clock sits just left of the power button.
@@ -9696,7 +11079,13 @@ fn draw_statusbar_h(
     if cursor.is_some_and(|cursor| hits.wifi.contains(cursor)) {
         painter.rect_filled(hits.wifi, 4.0, THEME.panel_alt);
     }
-    draw_network_glyph(painter, pos2(rx, mid_y - 1.0), 8.0, &net.iface);
+    draw_network_glyph(
+        painter,
+        pos2(rx, mid_y - 1.0),
+        8.0,
+        &net.iface,
+        custom_icons,
+    );
     rx -= 18.0;
 
     // Volume and battery share the tray popup target.
@@ -9708,6 +11097,7 @@ fn draw_statusbar_h(
         audio.volume,
         audio.muted,
         audio.available,
+        custom_icons,
     );
     rx -= 16.0;
     draw_battery_state(
@@ -9716,6 +11106,7 @@ fn draw_statusbar_h(
         9.0,
         power_state.battery.as_ref(),
         power_state.on_ac,
+        custom_icons,
     );
     hits.tray = Rect::from_min_max(
         pos2(rx - 9.0, rect.min.y + 4.0),
@@ -9736,30 +11127,43 @@ fn draw_statusbar_h(
     if bell_hovered {
         painter.rect_filled(hits.bell, 4.0, THEME.panel_alt);
     }
-    draw_bell(painter, hits.bell, bell_hovered, dnd);
+    draw_bell(painter, hits.bell, bell_hovered, dnd, custom_icons);
     if unread > 0 && !dnd {
         painter.circle_filled(hits.bell.right_top() + vec2(-3.0, 4.0), 2.4, THEME.warn);
     }
     rx -= 20.0;
 
-    // Settings gear and lock button left of the bell.
-    let lock = Rect::from_center_size(pos2(rx - tool * 0.5, mid_y), vec2(tool, tool));
-    rx -= tool + 4.0;
+    // Third-party StatusNotifierItem icons sit left of the bell.
+    for item in tray_items.iter().take(6) {
+        if rx < x + 24.0 {
+            break;
+        }
+        let slot = Rect::from_center_size(pos2(rx - 8.0, mid_y), vec2(18.0, 18.0));
+        let hovered = cursor.is_some_and(|cursor| slot.expand(1.0).contains(cursor));
+        if hovered {
+            painter.rect_filled(slot.expand(1.0), 3.0, THEME.panel_alt);
+        }
+        draw_tray_icon(
+            painter,
+            slot,
+            item,
+            tray_textures
+                .get(&item.key)
+                .and_then(|(_, tex)| tex.as_ref()),
+        );
+        hits.sni_items.push((item.key.clone(), slot));
+        rx -= 20.0;
+    }
+
+    // Settings gear left of the bell.
     let gear = Rect::from_center_size(pos2(rx - tool * 0.5, mid_y), vec2(tool, tool));
     rx -= tool + 6.0;
-    for (button, kind) in [(gear, true), (lock, false)] {
-        let hovered = cursor.is_some_and(|cursor| button.contains(cursor));
-        if hovered {
-            painter.rect_filled(button, 3.0, THEME.panel_alt);
-        }
-        if kind {
-            draw_gear(painter, button, hovered);
-        } else {
-            draw_lock_glyph(painter, button);
-        }
+    let gear_hovered = cursor.is_some_and(|cursor| gear.contains(cursor));
+    if gear_hovered {
+        painter.rect_filled(gear, 3.0, THEME.panel_alt);
     }
+    draw_gear(painter, gear, gear_hovered, custom_icons);
     hits.settings = gear.expand(2.0);
-    hits.lock = lock.expand(2.0);
 
     // System tray: icons of running applications; clicking one restores it.
     let mut tx = rx - 4.0;
@@ -9778,7 +11182,7 @@ fn draw_statusbar_h(
         if cursor.is_some_and(|cursor| icon.expand(1.0).contains(cursor)) {
             painter.rect_filled(icon.expand(1.0), 2.0, THEME.panel_alt);
         }
-        draw_app_icon(painter, icon, index, apps, icons);
+        draw_app_icon(painter, icon, index, apps, icons, custom_icons);
         hits.tray_apps.push((info.id, icon));
         tx -= 18.0;
     }
@@ -9804,6 +11208,7 @@ fn draw_statusbar_v(
     painter: &Painter,
     rect: Rect,
     logo: Option<&TextureHandle>,
+    custom_icons: &CustomIcons,
     apps: &[AppEntry],
     icons: &[Option<TextureHandle>],
     pinned: &[usize],
@@ -9841,21 +11246,23 @@ fn draw_statusbar_v(
     // Start button (logo).
     let start = Rect::from_center_size(pos2(cx, y + cell * 0.5), vec2(cell, cell));
     hits.start = start;
-    if let Some(texture) = logo {
-        painter.image(
-            texture.id(),
-            start,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else {
-        painter.text(
-            start.center(),
-            Align2::CENTER_CENTER,
-            "K",
-            FontId::monospace(cell * 0.6),
-            THEME.accent,
-        );
+    if !draw_custom_icon(painter, custom_icons, "logo", start) {
+        if let Some(texture) = logo {
+            painter.image(
+                texture.id(),
+                start,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.text(
+                start.center(),
+                Align2::CENTER_CENTER,
+                "K",
+                FontId::monospace(cell * 0.6),
+                THEME.accent,
+            );
+        }
     }
     if cursor.is_some_and(|cursor| start.expand(2.0).contains(cursor)) {
         painter.rect_stroke(
@@ -9869,7 +11276,7 @@ fn draw_statusbar_v(
 
     // Show desktop.
     let show = Rect::from_center_size(pos2(cx, y + cell * 0.5), vec2(cell, cell));
-    draw_show_desktop_glyph(painter, show, cursor);
+    draw_show_desktop_glyph(painter, show, cursor, custom_icons);
     hits.show_desktop = show;
     y = show.max.y + 6.0;
 
@@ -9932,7 +11339,7 @@ fn draw_statusbar_v(
         if cursor.is_some_and(|cursor| icon.contains(cursor)) {
             painter.rect_filled(icon, 3.0, THEME.panel_alt);
         }
-        draw_app_icon(painter, icon, index, apps, icons);
+        draw_app_icon(painter, icon, index, apps, icons, custom_icons);
         if running.contains(&index) {
             painter.rect_filled(
                 Rect::from_min_max(
@@ -9988,18 +11395,19 @@ fn draw_statusbar_v(
             );
         }
         match mapped {
-            Some(index) => draw_app_icon(painter, button, index, apps, icons),
+            Some(index) => draw_app_icon(painter, button, index, apps, icons, custom_icons),
             None => draw_generic_window_icon(
                 painter,
                 button.shrink(2.0),
                 if minimized { THEME.muted } else { THEME.accent },
+                custom_icons,
             ),
         }
         hits.tasks.push((info.id, button));
         y += cell + 3.0;
     }
 
-    // Bottom tools: lock + settings gear stacked above the vertical clock.
+    // Bottom tools: settings gear above the vertical clock.
     let tool = 18.0;
     let mut by = rect.max.y - 6.0;
     let (time, _) = clock_parts();
@@ -10021,8 +11429,6 @@ fn draw_statusbar_v(
         pos2(rect.max.x - 2.0, clock_top + clock_height),
     );
     by = clock_top - 6.0;
-    let lock = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
-    by -= tool + 3.0;
     let gear = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
     by -= tool + 3.0;
     let power = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
@@ -10032,27 +11438,21 @@ fn draw_statusbar_v(
     let wifi = Rect::from_center_size(pos2(cx, by - tool * 0.5), vec2(tool, tool));
     by -= tool + 3.0;
     let tray = Rect::from_center_size(pos2(cx, by - tool * 0.45), vec2(tool * 1.6, tool * 0.8));
-    for (button, is_gear) in [(gear, true), (lock, false)] {
-        let hovered = cursor.is_some_and(|cursor| button.contains(cursor));
-        if hovered {
-            painter.rect_filled(button, 3.0, THEME.panel_alt);
-        }
-        if is_gear {
-            draw_gear(painter, button, hovered);
-        } else {
-            draw_lock_glyph(painter, button);
-        }
+    let gear_hovered = cursor.is_some_and(|cursor| gear.contains(cursor));
+    if gear_hovered {
+        painter.rect_filled(gear, 3.0, THEME.panel_alt);
     }
+    draw_gear(painter, gear, gear_hovered, custom_icons);
     let power_hovered = cursor.is_some_and(|cursor| power.contains(cursor));
     if power_hovered {
         painter.rect_filled(power, 3.0, THEME.panel_alt);
     }
-    draw_power_glyph(painter, power, power_hovered);
+    draw_power_glyph(painter, power, power_hovered, custom_icons);
     let bell_hovered = cursor.is_some_and(|cursor| bell.contains(cursor));
     if bell_hovered {
         painter.rect_filled(bell, 3.0, THEME.panel_alt);
     }
-    draw_bell(painter, bell, bell_hovered, dnd);
+    draw_bell(painter, bell, bell_hovered, dnd, custom_icons);
     if unread > 0 && !dnd {
         painter.circle_filled(bell.right_top() + vec2(-3.0, 4.0), 2.4, THEME.warn);
     }
@@ -10060,7 +11460,7 @@ fn draw_statusbar_v(
     if wifi_hovered {
         painter.rect_filled(wifi, 3.0, THEME.panel_alt);
     }
-    draw_network_glyph(painter, wifi.center(), 7.0, &net.iface);
+    draw_network_glyph(painter, wifi.center(), 7.0, &net.iface, custom_icons);
     let tray_hovered = cursor.is_some_and(|cursor| tray.contains(cursor));
     if tray_hovered {
         painter.rect_filled(tray, 3.0, THEME.panel_alt);
@@ -10071,6 +11471,7 @@ fn draw_statusbar_v(
         6.5,
         power_state.battery.as_ref(),
         power_state.on_ac,
+        custom_icons,
     );
     draw_volume_state(
         painter,
@@ -10079,9 +11480,9 @@ fn draw_statusbar_v(
         audio.volume,
         audio.muted,
         audio.available,
+        custom_icons,
     );
     hits.settings = gear.expand(2.0);
-    hits.lock = lock.expand(2.0);
     hits.power = power.expand(2.0);
     hits.bell = bell.expand(2.0);
     hits.wifi = wifi.expand(2.0);
@@ -10176,6 +11577,45 @@ fn draw_slider(painter: &Painter, rect: Rect, fraction: f32, enabled: bool, hot:
     );
 }
 
+/// Draws a third-party tray icon, falling back to its initial when the app
+/// did not provide a usable icon.
+fn draw_tray_icon(painter: &Painter, rect: Rect, item: &TrayItem, texture: Option<&TextureHandle>) {
+    match texture {
+        Some(texture) => {
+            painter.image(
+                texture.id(),
+                rect.shrink(2.0),
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            if item.status == "NeedsAttention" {
+                painter.circle_filled(rect.right_top() + vec2(-2.0, 2.0), 2.2, THEME.warn);
+            }
+        }
+        None => {
+            painter.rect_stroke(
+                rect.shrink(2.5),
+                2.0,
+                Stroke::new(1.0, THEME.accent_dim),
+                StrokeKind::Inside,
+            );
+            let label = item
+                .title
+                .chars()
+                .next()
+                .map(|ch| ch.to_uppercase().to_string())
+                .unwrap_or_else(|| String::from("T"));
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                FontId::monospace(8.5),
+                THEME.accent,
+            );
+        }
+    }
+}
+
 /// Sun glyph for brightness controls.
 fn draw_sun_glyph(painter: &Painter, center: Pos2, radius: f32) {
     painter.circle_filled(center, radius * 0.42, THEME.accent_dim);
@@ -10192,7 +11632,25 @@ fn draw_sun_glyph(painter: &Painter, center: Pos2, radius: f32) {
 }
 
 /// Notification bell glyph with a small clapper; muted for do-not-disturb.
-fn draw_bell(painter: &Painter, rect: Rect, hovered: bool, muted: bool) {
+fn draw_bell(
+    painter: &Painter,
+    rect: Rect,
+    hovered: bool,
+    muted: bool,
+    custom_icons: &CustomIcons,
+) {
+    if let Some(texture) = custom_icons
+        .get(if muted { "bell_dnd" } else { "bell" })
+        .or_else(|| custom_icons.get("bell"))
+    {
+        let side = rect.width().min(rect.height()).min(18.0);
+        draw_texture_fit(
+            painter,
+            texture,
+            Rect::from_center_size(rect.center(), vec2(side, side)),
+        );
+        return;
+    }
     let color = if muted {
         THEME.muted
     } else if hovered {
@@ -10246,7 +11704,10 @@ fn draw_signal(painter: &Painter, rect: Rect, signal: u8, active: bool) {
     }
 }
 
-fn draw_gear(painter: &Painter, rect: Rect, hovered: bool) {
+fn draw_gear(painter: &Painter, rect: Rect, hovered: bool, custom_icons: &CustomIcons) {
+    if draw_custom_icon(painter, custom_icons, "gear", rect.shrink(1.0)) {
+        return;
+    }
     let color = if hovered {
         THEME.accent
     } else {
@@ -10269,25 +11730,22 @@ fn draw_gear(painter: &Painter, rect: Rect, hovered: bool) {
     }
 }
 
-fn draw_lock_glyph(painter: &Painter, rect: Rect) {
-    let body = Rect::from_center_size(rect.center() + vec2(0.0, 2.0), vec2(8.5, 6.5));
-    painter.rect_stroke(
-        body,
-        1.0,
-        Stroke::new(1.1, THEME.accent_dim),
-        StrokeKind::Inside,
-    );
-    painter.circle_filled(pos2(body.center().x, body.center().y), 1.4, THEME.accent);
-    let mut shackle = Vec::new();
-    for step in 0..=8 {
-        let angle = std::f32::consts::PI + step as f32 / 8.0 * std::f32::consts::PI;
-        shackle.push(pos2(body.center().x, body.center().y) + vec2(angle.cos(), angle.sin()) * 3.4);
-    }
-    painter.add(Shape::line(shackle, Stroke::new(1.1, THEME.accent_dim)));
-}
-
 /// Picks the wired or wireless glyph for the default-route interface.
-fn draw_network_glyph(painter: &Painter, center: Pos2, radius: f32, iface: &str) {
+fn draw_network_glyph(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    iface: &str,
+    custom_icons: &CustomIcons,
+) {
+    if let Some(texture) = custom_icons.get("wifi") {
+        draw_texture_fit(
+            painter,
+            texture,
+            Rect::from_center_size(center, vec2(radius * 2.4, radius * 2.4)),
+        );
+        return;
+    }
     if iface.is_empty() {
         draw_ethernet(painter, center, radius, true);
     } else if crate::services::netmon::iface_is_wireless(iface) {
@@ -10365,7 +11823,19 @@ fn draw_volume_state(
     volume: u8,
     muted: bool,
     available: bool,
+    custom_icons: &CustomIcons,
 ) {
+    if let Some(texture) = custom_icons
+        .get(if muted { "volume_muted" } else { "volume" })
+        .or_else(|| custom_icons.get("volume"))
+    {
+        draw_texture_fit(
+            painter,
+            texture,
+            Rect::from_center_size(center, vec2(radius * 2.4, radius * 2.4)),
+        );
+        return;
+    }
     let color = if !available || muted {
         THEME.muted
     } else {
@@ -10435,7 +11905,24 @@ fn draw_battery_state(
     radius: f32,
     battery: Option<&Battery>,
     on_ac: bool,
+    custom_icons: &CustomIcons,
 ) {
+    let preview_charging = battery.is_some_and(|battery| battery.charging());
+    if let Some(texture) = custom_icons
+        .get(if preview_charging {
+            "battery_charging"
+        } else {
+            "battery"
+        })
+        .or_else(|| custom_icons.get("battery"))
+    {
+        draw_texture_fit(
+            painter,
+            texture,
+            Rect::from_center_size(center, vec2(radius * 2.4, radius * 2.4)),
+        );
+        return;
+    }
     let body = Rect::from_center_size(center + vec2(-1.0, 0.0), vec2(radius * 1.6, radius));
     let (color, fill, charging) = match battery {
         Some(battery) => {
@@ -10484,33 +11971,60 @@ fn draw_battery_state(
 }
 
 /// Power symbol: an open circle with a stem, like a hardware power button.
-fn draw_power_glyph(painter: &Painter, rect: Rect, hovered: bool) {
+fn draw_power_glyph(painter: &Painter, rect: Rect, hovered: bool, custom_icons: &CustomIcons) {
+    if draw_custom_icon(painter, custom_icons, "power", rect.shrink(1.0)) {
+        return;
+    }
     let color = if hovered {
         THEME.accent
     } else {
         THEME.accent_dim
     };
-    let center = rect.center();
-    let radius = rect.width() * 0.26;
-    let mut arc = Vec::new();
-    for step in 0..=18 {
-        let angle = -1.2 + step as f32 / 18.0 * (std::f32::consts::TAU - 2.4);
+    let center = rect.center() + vec2(0.0, 0.5);
+    let radius = rect.width().min(rect.height()) * 0.27;
+    let stroke = Stroke::new(1.6, color);
+    // Standard power symbol (IEC 5009): a ring open at the top with a
+    // vertical stem passing through the gap. Angle 0 maps to 12 o'clock.
+    let gap = 0.62;
+    let segments = 40;
+    let mut arc = Vec::with_capacity(segments + 1);
+    for step in 0..=segments {
+        let angle = gap + step as f32 / segments as f32 * (std::f32::consts::TAU - gap * 2.0);
         arc.push(center + vec2(angle.sin(), -angle.cos()) * radius);
     }
-    painter.add(Shape::line(arc, Stroke::new(1.2, color)));
+    // Round caps at both ends of the arc.
+    if let (Some(first), Some(last)) = (arc.first().copied(), arc.last().copied()) {
+        painter.circle_filled(first, 0.8, color);
+        painter.circle_filled(last, 0.8, color);
+    }
+    painter.add(Shape::line(arc, stroke));
+    let stem_top = center.y - radius - radius * 0.32;
+    let stem_bottom = center.y - radius * 0.28;
     painter.line_segment(
-        [
-            pos2(center.x, center.y - radius - 1.5),
-            pos2(center.x, center.y - radius * 0.15),
-        ],
-        Stroke::new(1.4, color),
+        [pos2(center.x, stem_top), pos2(center.x, stem_bottom)],
+        Stroke::new(1.6, color),
     );
+    painter.circle_filled(pos2(center.x, stem_top), 0.8, color);
 }
 
 /// Small green window controls: minus, box, cross.
-fn draw_win_glyph(painter: &Painter, rect: Rect, kind: WinButton, hovered: bool) {
+fn draw_win_glyph(
+    painter: &Painter,
+    rect: Rect,
+    kind: WinButton,
+    hovered: bool,
+    custom_icons: &CustomIcons,
+) {
     if hovered {
         painter.rect_filled(rect, 2.0, Color32::from_rgba_unmultiplied(47, 163, 107, 34));
+    }
+    let slot = match kind {
+        WinButton::Minimize => "win_min",
+        WinButton::Maximize => "win_max",
+        WinButton::Close => "win_close",
+    };
+    if draw_custom_icon(painter, custom_icons, slot, rect.shrink(1.0)) {
+        return;
     }
     let inner = rect.shrink(4.0);
     let stroke = Stroke::new(1.5, THEME.accent);
@@ -10729,7 +12243,228 @@ fn settings_tab_name(name: &str) -> &'static str {
         "性能" => tr("性能", "PERFORMANCE"),
         "界面" => tr("界面", "INTERFACE"),
         "会话" => tr("会话", "SESSION"),
-        _ => tr("外观", "APPEARANCE"),
+        "输入" => tr("输入", "INPUT"),
+        "外观" => tr("外观", "APPEARANCE"),
+        _ => tr("图标", "ICONS"),
+    }
+}
+
+fn settings_tab_desc(tab: usize) -> &'static str {
+    match tab {
+        0 => tr(
+            "界面渲染、帧率与窗口特效",
+            "Rendering, frame rate and window effects",
+        ),
+        1 => tr(
+            "状态栏布局、光标与固定应用",
+            "Status bar layout, cursor and pinned apps",
+        ),
+        2 => tr(
+            "锁屏、终端、音效与系统控制",
+            "Lock screen, terminal, sound and system controls",
+        ),
+        3 => tr(
+            "指针速度、触控板与键盘输入",
+            "Pointer speed, touchpad and keyboard input",
+        ),
+        4 => tr(
+            "强调色、壁纸、光标与界面缩放",
+            "Accent colour, wallpaper, cursor and UI scale",
+        ),
+        _ => tr(
+            "自定义状态栏、顶栏、应用栏与窗口按钮图标",
+            "Custom icons for bars, dock and window controls",
+        ),
+    }
+}
+
+/// Draws the title and one-line description at the top of a settings tab.
+fn draw_settings_heading(painter: &Painter, content: Rect, tab: usize) {
+    let name = SETTINGS_TABS.get(tab).copied().unwrap_or("性能");
+    painter.text(
+        pos2(content.min.x, content.min.y + 8.0),
+        Align2::LEFT_CENTER,
+        settings_tab_name(name),
+        FontId::proportional(18.0),
+        THEME.text,
+    );
+    painter.text(
+        pos2(content.min.x, content.min.y + 32.0),
+        Align2::LEFT_CENTER,
+        settings_tab_desc(tab),
+        FontId::proportional(11.5),
+        THEME.muted,
+    );
+    painter.line_segment(
+        [
+            pos2(content.min.x, content.min.y + 48.0),
+            pos2(content.max.x, content.min.y + 48.0),
+        ],
+        Stroke::new(1.0, THEME.line),
+    );
+}
+
+/// Simple geometric icons for the settings categories.
+fn draw_settings_tab_icon(painter: &Painter, index: usize, center: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.6, color);
+    match index {
+        0 => {
+            // Performance: bar chart.
+            for (offset, height) in [(-6.0, 7.0), (0.0, 12.0), (6.0, 9.0)] {
+                let bottom = center.y + 6.0;
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        pos2(center.x + offset - 1.5, bottom - height),
+                        vec2(3.0, height),
+                    ),
+                    1.0,
+                    color,
+                );
+            }
+        }
+        1 => {
+            // Interface: monitor.
+            let screen = Rect::from_center_size(pos2(center.x, center.y - 1.5), vec2(16.0, 11.0));
+            painter.rect_stroke(screen, 2.0, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [pos2(center.x, screen.max.y), pos2(center.x, center.y + 6.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - 4.5, center.y + 6.0),
+                    pos2(center.x + 4.5, center.y + 6.0),
+                ],
+                stroke,
+            );
+        }
+        2 => {
+            // Session: power symbol.
+            painter.circle_stroke(pos2(center.x, center.y + 1.0), 6.5, stroke);
+            painter.line_segment(
+                [pos2(center.x, center.y - 7.0), pos2(center.x, center.y)],
+                stroke,
+            );
+        }
+        3 => {
+            // Input: mouse.
+            let body = Rect::from_center_size(center, vec2(11.0, 16.0));
+            painter.rect_stroke(body, 5.5, stroke, StrokeKind::Inside);
+            painter.line_segment(
+                [pos2(center.x, center.y - 4.0), pos2(center.x, center.y)],
+                stroke,
+            );
+        }
+        4 => {
+            // Appearance: palette dots.
+            painter.circle_stroke(center, 7.0, stroke);
+            painter.circle_filled(pos2(center.x - 2.5, center.y - 2.0), 1.5, color);
+            painter.circle_filled(pos2(center.x + 2.5, center.y - 1.0), 1.5, color);
+            painter.circle_filled(pos2(center.x, center.y + 2.5), 1.5, color);
+        }
+        _ => {
+            // Icons: four tiles.
+            for (dx, dy) in [(-5.0, -5.0), (1.5, -5.0), (-5.0, 1.5), (1.5, 1.5)] {
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(center.x + dx, center.y + dy), vec2(4.5, 4.5)),
+                    1.5,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+fn setting_row_rect(inner: Rect, row: usize) -> Rect {
+    Rect::from_min_size(
+        pos2(inner.min.x, inner.min.y + row as f32 * SETTING_ROW_STRIDE),
+        vec2(inner.width(), SETTING_ROW_HEIGHT),
+    )
+}
+
+fn is_toggle_option(label: &str) -> bool {
+    matches!(label, "开" | "关" | "ON" | "OFF")
+}
+
+/// Short explanation shown under a setting label.
+fn setting_hint(label: &str) -> &'static str {
+    match label {
+        "帧率上限" | "FPS LIMIT" => tr(
+            "动画与界面的最高刷新率，越高越流畅但更耗 CPU",
+            "Maximum refresh rate; smoother but uses more CPU",
+        ),
+        "空闲帧率" | "IDLE FPS" => tr(
+            "无操作时降低刷新率以节省资源",
+            "Lower refresh rate while idle to save resources",
+        ),
+        "窗口特效" | "WINDOW EFFECTS" => tr(
+            "圆角、投影与窗口开启动画",
+            "Rounded corners, shadows and window open animations",
+        ),
+        "光标动态" | "CURSOR MOTION" => tr(
+            "位图光标随状态播放帧动画",
+            "Animate bitmap cursor frames with state",
+        ),
+        "状态栏" | "STATUS BARS" => tr(
+            "可同时在多个屏幕边缘显示状态栏",
+            "Show status bars on multiple screen edges",
+        ),
+        "光标大小" | "CURSOR SIZE" => {
+            tr("鼠标指针的缩放尺寸", "Scaling size of the mouse pointer")
+        }
+        "启动时锁定" | "LOCK ON STARTUP" => tr(
+            "进入桌面时先显示锁屏界面",
+            "Show the lock screen when the session starts",
+        ),
+        "终端应用" | "CONSOLE APPS" => tr(
+            "命令行程序在桌面内置终端或外部终端中运行",
+            "Run console applications in the built-in or an external terminal",
+        ),
+        "终端背景" | "TERM BACKGROUND" => tr(
+            "内置终端窗口的背景样式",
+            "Background style of the built-in terminal",
+        ),
+        "音效风格" | "SOUND STYLE" => tr(
+            "界面操作的提示音音色",
+            "Timbre of interface feedback sounds",
+        ),
+        "自动锁屏" | "AUTO LOCK" => tr(
+            "无操作达到设定时间后自动锁定",
+            "Lock the session after a period of inactivity",
+        ),
+        "指针速度" | "POINTER SPEED" => tr(
+            "同时作用于鼠标与触控板的移动速度",
+            "Movement speed for both mouse and touchpad",
+        ),
+        "触控板滚动" | "TOUCHPAD SCROLL" => tr(
+            "双指上下滑动滚动页面",
+            "Scroll pages with two-finger swipes",
+        ),
+        "自然滚动" | "NATURAL SCROLL" => tr(
+            "内容跟随手指方向滚动",
+            "Content follows your finger movement",
+        ),
+        "轻点点击" | "TAP TO CLICK" => {
+            tr("轻点触控板触发单击", "Tap the touchpad once to click")
+        }
+        "虚拟键盘" | "KEYBOARD" => tr(
+            "在屏幕上显示虚拟键盘",
+            "Show the on-screen virtual keyboard",
+        ),
+        "光标样式" | "CURSOR STYLE" => tr(
+            "指针的配色与填充风格",
+            "Colour and fill style of the cursor",
+        ),
+        "按键动效" | "KEY EFFECT" => tr(
+            "按键时的高亮反馈动画",
+            "Highlight animation when keys are pressed",
+        ),
+        "音效" | "SOUND" => tr("操作与提示音效开关", "Enable interface and feedback sounds"),
+        "界面缩放" | "UI SCALE" => tr(
+            "自动按 1280×800 等比缩放，或固定比例",
+            "Scale uniformly from 1280×800 or use a fixed scale",
+        ),
+        _ => "",
     }
 }
 

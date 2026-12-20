@@ -1,5 +1,6 @@
 use egui::{Align2, FontId, Painter, Rect, pos2, vec2};
 
+use crate::app::i18n::{pick, tr};
 use crate::app::theme::THEME;
 use crate::core::metrics::{MetricsSnapshot, human_bytes};
 use crate::ui::components::bar::{bar, usage_color};
@@ -7,17 +8,17 @@ use crate::ui::components::graph::line_graph;
 use crate::ui::components::panel::{clamp_text, kv_row, panel};
 
 pub fn draw_sysinfo(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
-    let inner = panel(painter, rect, "SYSTEM // INFO");
+    let inner = panel(painter, rect, tr("系统 // 信息", "SYSTEM // INFO"));
 
     let rows = [
-        ("HOST", metrics.host.clone()),
-        ("KERNEL", clamp_text(&metrics.kernel, 20)),
-        ("DISTRO", clamp_text(&metrics.os, 20)),
-        ("CPU", clamp_text(&metrics.cpu_brand, 20)),
-        ("UPTIME", format_uptime(metrics.uptime)),
-        ("PROCS", metrics.processes.to_string()),
+        (tr("主机", "HOST"), metrics.host.clone()),
+        (tr("内核", "KERNEL"), clamp_text(&metrics.kernel, 20)),
+        (tr("发行版", "DISTRO"), clamp_text(&metrics.os, 20)),
+        (tr("处理器", "CPU"), clamp_text(&metrics.cpu_brand, 20)),
+        (tr("运行时间", "UPTIME"), format_uptime(metrics.uptime)),
+        (tr("进程", "PROCS"), metrics.processes.to_string()),
         (
-            "LOAD",
+            tr("负载", "LOAD"),
             format!(
                 "{:.2}  {:.2}  {:.2}",
                 metrics.load[0], metrics.load[1], metrics.load[2]
@@ -31,7 +32,7 @@ pub fn draw_sysinfo(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
 }
 
 pub fn draw_cpu(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
-    let inner = panel(painter, rect, "CPU // LOAD");
+    let inner = panel(painter, rect, tr("处理器 // 负载", "CPU // LOAD"));
     if inner.height() < 10.0 {
         return;
     }
@@ -48,10 +49,17 @@ pub fn draw_cpu(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
     painter.text(
         pos2(graph.min.x, inner.min.y),
         Align2::LEFT_TOP,
-        format!(
-            "{}T · LOAD {:.2}",
-            metrics.cpu_per_core.len(),
-            metrics.load[0]
+        pick(
+            format!(
+                "{}核 · 负载 {:.2}",
+                metrics.cpu_per_core.len(),
+                metrics.load[0]
+            ),
+            format!(
+                "{}T · LOAD {:.2}",
+                metrics.cpu_per_core.len(),
+                metrics.load[0]
+            ),
         ),
         FontId::monospace(8.0),
         THEME.muted,
@@ -76,7 +84,7 @@ pub fn draw_cpu(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
 
 /// Scrollable process list. `scroll` is the first visible row.
 pub fn draw_tasks(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, scroll: usize) {
-    let inner = panel(painter, rect, "TASKS // PROCESS");
+    let inner = panel(painter, rect, tr("任务 // 进程", "TASKS // PROCESS"));
     if inner.height() < 22.0 {
         return;
     }
@@ -92,7 +100,7 @@ pub fn draw_tasks(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, scro
     painter.text(
         pos2(inner.min.x + 42.0, header_y),
         Align2::LEFT_TOP,
-        "NAME",
+        tr("名称", "NAME"),
         FontId::monospace(8.0),
         THEME.muted,
     );
@@ -106,7 +114,7 @@ pub fn draw_tasks(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, scro
     painter.text(
         pos2(inner.max.x, header_y),
         Align2::RIGHT_TOP,
-        "MEM",
+        tr("内存", "MEM"),
         FontId::monospace(8.0),
         THEME.muted,
     );
@@ -182,7 +190,7 @@ pub fn draw_tasks(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot, scro
 }
 
 pub fn draw_memory(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
-    let inner = panel(painter, rect, "MEMORY // SWAP");
+    let inner = panel(painter, rect, tr("内存 // 交换", "MEMORY // SWAP"));
 
     let used_gb = metrics.mem_used as f64 / 1024.0 / 1024.0 / 1024.0;
     let total_gb = metrics.mem_total as f64 / 1024.0 / 1024.0 / 1024.0;
@@ -209,7 +217,10 @@ pub fn draw_memory(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
         painter.text(
             pos2(inner.max.x, inner.min.y + 1.0),
             Align2::RIGHT_TOP,
-            format!("MEM {percent:.0}% · SWP {swap_percent:.0}%"),
+            pick(
+                format!("内存 {percent:.0}% · 交换 {swap_percent:.0}%"),
+                format!("MEM {percent:.0}% · SWP {swap_percent:.0}%"),
+            ),
             FontId::monospace(8.0),
             THEME.muted,
         );
@@ -260,7 +271,7 @@ pub fn draw_memory(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
     painter.text(
         pos2(inner.min.x, inner.min.y + 40.0),
         Align2::LEFT_TOP,
-        "SWAP",
+        tr("交换", "SWAP"),
         FontId::monospace(9.0),
         THEME.muted,
     );
@@ -268,7 +279,7 @@ pub fn draw_memory(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
         pos2(inner.max.x, inner.min.y + 40.0),
         Align2::RIGHT_TOP,
         if metrics.swap_total == 0 {
-            "none".to_string()
+            tr("无", "none").to_string()
         } else {
             format!("{swap_percent:.0}%")
         },
@@ -288,7 +299,10 @@ pub fn draw_memory(painter: &Painter, rect: Rect, metrics: &MetricsSnapshot) {
     painter.text(
         pos2(inner.min.x, inner.max.y - 4.0),
         Align2::LEFT_BOTTOM,
-        format!("{} PROCESSES", metrics.processes),
+        pick(
+            format!("{} 个进程", metrics.processes),
+            format!("{} PROCESSES", metrics.processes),
+        ),
         FontId::monospace(9.0),
         THEME.muted,
     );

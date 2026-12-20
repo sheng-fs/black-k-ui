@@ -67,7 +67,7 @@ pub fn draw_threat_map(
     painter.text(
         pos2(frame.min.x + 16.0, frame.min.y + 18.0),
         Align2::LEFT_CENTER,
-        "GLOBAL // THREAT MAP",
+        crate::app::i18n::tr("全球 // 威胁地图", "GLOBAL // THREAT MAP"),
         FontId::monospace(12.0),
         THEME.accent,
     );
@@ -75,7 +75,7 @@ pub fn draw_threat_map(
         pos2(frame.min.x + 224.0, frame.min.y + 18.0),
         Align2::LEFT_CENTER,
         crate::app::i18n::tr(
-            "全球网络安全态势 · DDoS LIVE VISUALISATION",
+            "全球网络安全态势 · DDoS 实时可视化",
             "GLOBAL CYBER THREAT PICTURE · DDoS LIVE VISUALISATION",
         ),
         FontId::monospace(8.0),
@@ -132,9 +132,9 @@ pub fn draw_threat_map(
         badge.center(),
         Align2::CENTER_CENTER,
         if live {
-            "LIVE · RADWARE FEED"
+            crate::app::i18n::tr("实时 · RADWARE 数据源", "LIVE · RADWARE FEED")
         } else {
-            "SIMULATED · OFFLINE"
+            crate::app::i18n::tr("模拟 · 离线", "SIMULATED · OFFLINE")
         },
         FontId::monospace(7.5),
         if live { THEME.accent } else { THEME.warn },
@@ -166,17 +166,27 @@ pub fn draw_threat_map(
     painter.text(
         pos2(frame.min.x + 14.0, frame.max.y - 13.0),
         Align2::LEFT_CENTER,
-        "ARC = DDoS ATTACK VECTOR · ROBINSON PROJECTION · CLICK ✕ OR ESC TO CLOSE",
+        crate::app::i18n::tr(
+            "弧线 = DDoS 攻击向量 · 罗宾逊投影 · 点击 ✕ 或 ESC 关闭",
+            "ARC = DDoS ATTACK VECTOR · ROBINSON PROJECTION · CLICK ✕ OR ESC TO CLOSE",
+        ),
         FontId::monospace(7.0),
         THEME.muted,
     );
     painter.text(
         pos2(frame.max.x - 14.0, frame.max.y - 13.0),
         Align2::RIGHT_CENTER,
-        format!(
-            "{} ATTACKS OBSERVED · {} SOURCES",
-            feed.total(),
-            SOURCES.len()
+        crate::app::i18n::pick(
+            format!(
+                "已观测 {} 次攻击 · {} 个数据源",
+                feed.total(),
+                SOURCES.len()
+            ),
+            format!(
+                "{} ATTACKS OBSERVED · {} SOURCES",
+                feed.total(),
+                SOURCES.len()
+            ),
         ),
         FontId::monospace(7.0),
         THEME.accent_dim,
@@ -324,7 +334,7 @@ fn draw_map_body(painter: &Painter, slot: Rect, time: f32, feed: &ThreatFeed, fi
         painter.text(
             point + vec2(6.0, -5.0),
             Align2::LEFT_BOTTOM,
-            "YOU",
+            crate::app::i18n::tr("当前", "YOU"),
             FontId::monospace(7.0),
             THEME.warn,
         );
@@ -443,14 +453,17 @@ fn draw_side_panel(painter: &Painter, side: Rect, feed: &ThreatFeed, cursor: Opt
     painter.text(
         pos2(side.min.x + 8.0, y),
         Align2::LEFT_TOP,
-        "LIVE ATTACKS",
+        crate::app::i18n::tr("实时攻击", "LIVE ATTACKS"),
         FontId::monospace(8.0),
         THEME.muted,
     );
     painter.text(
         pos2(side.max.x - 8.0, y),
         Align2::RIGHT_TOP,
-        format!("TOTAL // {}", feed.total()),
+        crate::app::i18n::pick(
+            format!("总计 // {}", feed.total()),
+            format!("TOTAL // {}", feed.total()),
+        ),
         FontId::monospace(8.0),
         THEME.accent_dim,
     );
@@ -529,7 +542,7 @@ fn draw_side_panel(painter: &Painter, side: Rect, feed: &ThreatFeed, cursor: Opt
     painter.text(
         pos2(side.min.x + 8.0, list_top),
         Align2::LEFT_TOP,
-        "FEED SOURCES",
+        crate::app::i18n::tr("数据源", "FEED SOURCES"),
         FontId::monospace(7.0),
         THEME.muted,
     );
@@ -543,9 +556,15 @@ fn draw_side_panel(painter: &Painter, side: Rect, feed: &ThreatFeed, cursor: Opt
         );
     }
     let mode = if feed.live() {
-        ("MODE // LIVE", THEME.accent)
+        (
+            crate::app::i18n::tr("模式 // 实时", "MODE // LIVE"),
+            THEME.accent,
+        )
     } else {
-        ("MODE // SIMULATED (OFFLINE)", THEME.warn)
+        (
+            crate::app::i18n::tr("模式 // 模拟（离线）", "MODE // SIMULATED (OFFLINE)"),
+            THEME.warn,
+        )
     };
     painter.text(
         pos2(side.max.x - 8.0, side.max.y - 8.0),

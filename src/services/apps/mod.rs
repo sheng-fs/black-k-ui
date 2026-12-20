@@ -120,8 +120,27 @@ fn spawn_program(program: &str, args: &[String]) -> std::io::Result<std::process
         .env("GDK_BACKEND", "x11")
         .env("MOZ_ENABLE_WAYLAND", "0")
         .env("QT_QPA_PLATFORM", "xcb")
+        .env("SAL_USE_VCLPLUGIN", "gtk3")
         .env("GTK_THEME", "Adwaita:dark")
-        .env("QT_STYLE_OVERRIDE", "Adwaita-Dark");
+        .env("QT_STYLE_OVERRIDE", "Adwaita-Dark")
+        .env("XDG_CURRENT_DESKTOP", "BLACKK")
+        .env("XDG_SESSION_DESKTOP", "blackk")
+        .env("XDG_SESSION_TYPE", "x11")
+        .env("XDG_SESSION_CLASS", "user")
+        .env("DESKTOP_SESSION", "blackk")
+        .env_remove("WAYLAND_DISPLAY");
+    if std::env::var_os("XDG_DATA_DIRS").is_none() {
+        command.env("XDG_DATA_DIRS", "/usr/local/share:/usr/share");
+    }
+    if std::env::var_os("XDG_CONFIG_DIRS").is_none() {
+        command.env("XDG_CONFIG_DIRS", "/etc/xdg");
+    }
+    if let Some((uid, _, _)) = crate::services::auth::child_identity() {
+        let runtime = format!("/run/user/{uid}");
+        if Path::new(&runtime).is_dir() {
+            command.env("XDG_RUNTIME_DIR", runtime);
+        }
+    }
     apply_child_identity(&mut command);
     prepare_child(&mut command);
     let stderr = std::fs::OpenOptions::new()
@@ -131,6 +150,111 @@ fn spawn_program(program: &str, args: &[String]) -> std::io::Result<std::process
         .ok();
     command.stderr(stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
     command.spawn()
+}
+
+/// Applies the signed-in account's environment for the HUD and every child
+/// process it launches (locale, XDG session markers, input method variables).
+pub fn configure_session_environment(user: &crate::services::auth::UserRecord) {
+    unsafe {
+        std::env::set_var("HOME", &user.home);
+        std::env::set_var("USER", &user.name);
+        std::env::set_var("LOGNAME", &user.name);
+        std::env::set_var("SHELL", &user.shell);
+        std::env::set_var("XDG_SESSION_TYPE", "x11");
+        std::env::set_var("XDG_SESSION_CLASS", "user");
+        std::env::set_var("XDG_CURRENT_DESKTOP", "BLACKK");
+        std::env::set_var("XDG_SESSION_DESKTOP", "blackk");
+        std::env::set_var("DESKTOP_SESSION", "blackk");
+    }
+    // Pull session-wide variables (locale, input method, proxy, etc.) from
+    // /etc/environment when the service environment does not define them.
+    if let Ok(text) = std::fs::read_to_string("/etc/environment") {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim().trim_matches('"');
+            let valid = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            if valid && std::env::var_os(key).is_none() {
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+    }
+    // systemd services frequently start without LANG/LC_*; recover them from
+    // the distro locale configuration so apps and the shell stay localized.
+    if std::env::var("LANG").ok().is_none_or(|v| v.is_empty()) {
+        for path in ["/etc/default/locale", "/etc/locale.conf"] {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            let mut found = None;
+            for line in text.lines() {
+                let Some((key, value)) = line.trim().split_once('=') else {
+                    continue;
+                };
+                let value = value.trim().trim_matches('"');
+                if value.is_empty() {
+                    continue;
+                }
+                if key == "LANG" && found.is_none() {
+                    found = Some(value.to_string());
+                } else if matches!(key, "LANGUAGE" | "LC_MESSAGES")
+                    && std::env::var_os(key).is_none()
+                {
+                    unsafe {
+                        std::env::set_var(key, value);
+                    }
+                }
+            }
+            if let Some(lang) = found {
+                unsafe {
+                    std::env::set_var("LANG", lang);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Creates/updates the user's localized XDG folders non-interactively.
+pub fn ensure_user_dirs() {
+    if !in_path("xdg-user-dirs-update") {
+        return;
+    }
+    if let Ok(mut child) = spawn_program("xdg-user-dirs-update", &[]) {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+/// Core external tools required by the desktop; returned names are missing.
+pub fn missing_runtime_tools() -> Vec<&'static str> {
+    let tools: [(&str, &str); 8] = [
+        ("Xwayland", "Xwayland"),
+        ("openbox", "openbox"),
+        ("xcompmgr", "xcompmgr"),
+        ("xdotool", "xdotool"),
+        ("Xvfb", "Xvfb"),
+        ("ffmpeg", "ffmpeg"),
+        ("dbus-daemon", "dbus-daemon"),
+        ("xclip", "xclip"),
+    ];
+    tools
+        .into_iter()
+        .filter(|(_, command)| !in_path(command))
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// Spawns a detached helper (e.g. `xdg-open`) with the session credentials.
@@ -200,6 +324,9 @@ pub fn spawn_in_terminal(argv: &[String]) -> bool {
 fn in_path(program: &str) -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        || ["/usr/bin", "/bin", "/usr/local/bin"]
+            .iter()
+            .any(|dir| Path::new(dir).join(program).is_file())
 }
 
 /// Prepares a child process launched from the HUD: detaches stdin/stdout and
@@ -1001,6 +1128,38 @@ pub fn load_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
     Some((width, height, rgba))
 }
 
+/// Decodes a user-supplied component icon (PNG/SVG/JPEG/WebP/BMP/GIF) into
+/// straight RGBA8, downscaling oversized artwork to keep textures small.
+pub fn load_component_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"))
+    {
+        return load_svg_icon(path);
+    }
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    if decoded.width() == 0 || decoded.height() == 0 {
+        return None;
+    }
+    let decoded = if decoded.width() > 256 || decoded.height() > 256 {
+        decoded.resize(256, 256, image::imageops::FilterType::Lanczos3)
+    } else {
+        decoded
+    };
+    let rgba = decoded.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some((width as usize, height as usize, rgba.into_raw()))
+}
+
+/// Loads an icon by the desktop theme name used by tray items.
+pub fn load_icon_by_name(name: &str) -> Option<(usize, usize, Vec<u8>)> {
+    resolve_icon(name).and_then(|path| load_icon(&path))
+}
+
 /// Rasterises a vector icon to a 64px bitmap; most Linux icon themes ship
 /// SVG-only artwork for stock applications.
 fn load_svg_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
@@ -1038,6 +1197,183 @@ fn load_svg_icon(path: &Path) -> Option<(usize, usize, Vec<u8>)> {
         }
     }
     Some((width as usize, height as usize, rgba))
+}
+
+/// One entry read from an XDG autostart `.desktop` file.
+#[derive(Default)]
+struct AutoStartEntry {
+    exec: Option<String>,
+    terminal: bool,
+    hidden: bool,
+    enabled: bool,
+    try_exec: Option<String>,
+    only_show_in: Option<Vec<String>>,
+    not_show_in: Option<Vec<String>>,
+}
+
+fn parse_autostart(path: &Path) -> Option<AutoStartEntry> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut entry = AutoStartEntry {
+        enabled: true,
+        ..Default::default()
+    };
+    let mut in_entry = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key {
+            "Exec" => entry.exec = Some(value.to_string()),
+            "TryExec" => {
+                if !value.is_empty() {
+                    entry.try_exec = Some(value.to_string());
+                }
+            }
+            "Terminal" => entry.terminal = value == "true",
+            "Hidden" => entry.hidden = value == "true",
+            "X-GNOME-Autostart-enabled" => entry.enabled = value != "false",
+            "OnlyShowIn" => {
+                let names = split_desktop_list(value);
+                if !names.is_empty() {
+                    entry.only_show_in = Some(names);
+                }
+            }
+            "NotShowIn" => {
+                let names = split_desktop_list(value);
+                if !names.is_empty() {
+                    entry.not_show_in = Some(names);
+                }
+            }
+            _ => {}
+        }
+    }
+    entry.exec.as_ref()?;
+    Some(entry)
+}
+
+fn split_desktop_list(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn program_available(program: &str) -> bool {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return path.is_file();
+    }
+    in_path(program)
+}
+
+/// Launches the user's and system's XDG autostart entries for this session.
+///
+/// Entries hidden or disabled through `Hidden=true` / `OnlyShowIn` /
+/// `NotShowIn` are skipped, matching the freedesktop autostart specification.
+pub fn run_autostart() {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    match std::env::var("XDG_CONFIG_DIRS") {
+        Ok(value) if !value.is_empty() => {
+            for dir in value.split(':').filter(|dir| !dir.is_empty()) {
+                dirs.push(PathBuf::from(dir).join("autostart"));
+            }
+        }
+        _ => dirs.push(PathBuf::from("/etc/xdg/autostart")),
+    }
+    match std::env::var("XDG_CONFIG_HOME") {
+        Ok(value) if !value.is_empty() => dirs.push(PathBuf::from(value).join("autostart")),
+        _ => {
+            if let Ok(home) = std::env::var("HOME") {
+                dirs.push(PathBuf::from(home).join(".config/autostart"));
+            }
+        }
+    }
+
+    let mut entries: HashMap<String, AutoStartEntry> = HashMap::new();
+    for dir in dirs {
+        let Ok(files) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for file in files.flatten() {
+            let path = file.path();
+            if path.extension().is_none_or(|ext| ext != "desktop") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            if matches!(
+                id.as_str(),
+                "user-dirs-update-gtk" | "xdg-user-dirs-gtk-update"
+            ) {
+                continue;
+            }
+            if let Some(entry) = parse_autostart(&path) {
+                entries.insert(id, entry);
+            }
+        }
+    }
+
+    let desktop_names = ["BLACKK", "blackk"];
+    for (id, entry) in entries {
+        if entry.hidden || !entry.enabled {
+            continue;
+        }
+        if entry.only_show_in.as_ref().is_some_and(|list| {
+            !list
+                .iter()
+                .any(|name| desktop_names.contains(&name.as_str()))
+        }) {
+            continue;
+        }
+        if entry.not_show_in.as_ref().is_some_and(|list| {
+            list.iter()
+                .any(|name| desktop_names.contains(&name.as_str()))
+        }) {
+            continue;
+        }
+        if let Some(try_exec) = entry.try_exec.as_deref()
+            && !program_available(try_exec)
+        {
+            continue;
+        }
+        let Some(exec) = entry.exec else {
+            continue;
+        };
+        let args = exec_args(&exec);
+        let Some((program, rest)) = args.split_first() else {
+            continue;
+        };
+        if entry.terminal {
+            if !spawn_in_terminal(&args) {
+                eprintln!("[autostart] failed to open terminal for {id}");
+            }
+            continue;
+        }
+        match spawn_program(program, rest) {
+            Ok(mut child) => {
+                println!("[autostart] started {id}");
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(err) => eprintln!("[autostart] failed to start {id}: {err}"),
+        }
+    }
 }
 
 /// Image formats accepted as wallpapers.

@@ -308,12 +308,109 @@ pub fn switch_session(user: &str) -> Result<UserRecord, String> {
         )
     })?;
     if record.uid == 0 {
+        stop_user_manager();
         set_child_identity(None);
     } else {
         ensure_runtime_dir(&record);
+        start_user_manager(&record);
         set_child_identity(Some((record.uid, record.gid, record.groups.clone())));
     }
     Ok(record)
+}
+
+/// UID whose linger flag was enabled by this HUD process (if any).
+static LINGER_UID: Mutex<Option<(u32, String)>> = Mutex::new(None);
+
+/// Starts the account's systemd user manager so its session bus, PipeWire
+/// and WirePlumber come up even though the greeter authenticates through PAM
+/// without opening a logind session. Lingering keeps the user manager alive
+/// after unrelated logind sessions (SSH, SU) come and go.
+fn start_user_manager(user: &UserRecord) {
+    let uid = user.uid;
+    let name = user.name.clone();
+    let linger_path = format!("/var/lib/systemd/linger/{name}");
+    let already_lingering = std::path::Path::new(&linger_path).exists();
+    if let Ok(mut slot) = LINGER_UID.lock()
+        && !already_lingering
+    {
+        *slot = Some((uid, name.clone()));
+    }
+    let _ = std::thread::Builder::new()
+        .name("user-session".into())
+        .spawn(move || {
+            if !already_lingering {
+                let output = clean_command("loginctl")
+                    .args(["enable-linger", &name])
+                    .output();
+                match output {
+                    Ok(output) if output.status.success() => {
+                        println!("[auth] lingering enabled for {name}");
+                    }
+                    Ok(output) => eprintln!(
+                        "[auth] failed to enable linger for {name}: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ),
+                    Err(err) => eprintln!("[auth] failed to enable linger for {name}: {err}"),
+                }
+            }
+            let unit = format!("user@{uid}.service");
+            let output = clean_command("systemctl").args(["start", &unit]).output();
+            match output {
+                Ok(output) if output.status.success() => {
+                    println!("[auth] user manager started for {name}");
+                }
+                Ok(output) => eprintln!(
+                    "[auth] failed to start {unit}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(err) => eprintln!("[auth] failed to start {unit}: {err}"),
+            }
+        });
+}
+
+/// Releases the account's user manager when logging out or switching away.
+pub fn stop_user_manager() {
+    let managed = LINGER_UID.lock().ok().and_then(|mut slot| slot.take());
+    if let Some((uid, name)) = managed {
+        let _ = clean_command("loginctl")
+            .args(["disable-linger", &name])
+            .output();
+        let unit = format!("user@{uid}.service");
+        let _ = clean_command("systemctl").args(["stop", &unit]).output();
+    }
+}
+
+/// Terminates every process belonging to `name` (used on logout and when the
+/// greeter switches to a different account).
+pub fn terminate_user(name: &str) {
+    let _ = clean_command("loginctl")
+        .args(["terminate-user", name])
+        .output();
+}
+
+/// Forgets the signed-in account so the next login goes through the full
+/// session setup again (autostart, settings, terminal, user manager).
+pub fn clear_session() {
+    stop_user_manager();
+    set_session_user(None);
+    set_child_identity(None);
+    let root = lookup_user("root");
+    unsafe {
+        if let Some(root) = root {
+            std::env::set_var("HOME", root.home);
+            std::env::set_var("SHELL", root.shell);
+        }
+        std::env::set_var("USER", "root");
+        std::env::set_var("LOGNAME", "root");
+    }
+}
+
+fn clean_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS");
+    command
 }
 
 /// Creates `/run/user/<uid>` when missing so user daemons can reach it.

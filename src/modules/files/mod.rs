@@ -62,12 +62,11 @@ pub fn draw_files(
     entries: &[FileEntry],
     scroll: usize,
 ) -> Vec<(usize, Rect)> {
-    let title = format!(
-        "FILES // {}",
-        dir.file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".to_string())
-    );
+    let name = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_string());
+    let title = crate::app::i18n::pick(format!("文件 // {name}"), format!("FILES // {name}"));
     let inner = panel(painter, rect, &title);
     if inner.height() < 24.0 {
         return Vec::new();

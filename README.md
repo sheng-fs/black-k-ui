@@ -63,16 +63,19 @@ globe + CPU + processes + traffic on the right, on-screen keyboard and status ba
 | Status bars | Top / bottom / left / right, any combination; workspace switcher, pinned apps, icon-only task buttons, real volume/battery glyphs, notification bell, clock (click for calendar), power |
 | App search & run | Tap `Super` (`Win`) to open the start menu; type to filter apps, `↑`/`↓` select, `Enter` launches. `Alt+F2` or a leading `>` runs a command. Categories come from the system menu (Kali's 01–17 groups, then XDG categories) |
 | Workspaces & windows | 4 virtual desktops (`Super+1..4`, `Super+Shift+1..4` to move), `Alt+Tab` switcher, edge snapping with preview, `Super+Arrows` snap/maximize/restore, double-click titlebar to maximize, `Super+D/M/Q/E` |
-| Tray & OSD | Network interface/IP and rates, real volume/mute (PipeWire/PulseAudio/ALSA), brightness slider (software dimming without a backlight), battery/AC status, running apps; wired/Wi-Fi status glyph; drag or wheel sliders; media keys show an OSD |
+| Tray & OSD | Network interface/IP and rates, real volume/mute (PipeWire/PulseAudio/ALSA, click the output name to cycle devices), brightness slider (software dimming without a backlight), battery/AC status, running apps; wired/Wi-Fi status glyph; drag or wheel sliders; media keys show an OSD |
+| Third-party tray & autostart | Implements `org.kde.StatusNotifierWatcher` and DBusMenu: AppIndicator items such as PortalAutoLogin, nm-applet and blueman-applet appear left of the bell with clickable menus; login runs XDG autostart entries from `~/.config/autostart` and `/etc/xdg/autostart` |
+| Input | evdev keyboard/mouse/touchpad with hot-plug detection; CapsLock/Ctrl/Shift/Alt; touchpad single-finger motion, two-finger scrolling, tap-to-click plus configurable pointer speed and natural scrolling; built-in terminal mouse selection, `Ctrl+Shift+C/V` and X11 clipboard interop |
 | Notifications | D-Bus `org.freedesktop.Notifications` support (`notify-send`, apps), top-right toast cards, message centre with Do Not Disturb; calendar popup on clock click |
 | Task manager | Click the `CPU // LOAD` panel — launches the system task manager (`xfce4-taskmanager`, `gnome-system-monitor`, …) with a built-in fallback |
 | Wi-Fi | Click the network glyph: scan, pick an SSID, enter the passphrase (`nmcli`), results mirrored into the notification centre |
-| Power menu | Suspend / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |
+| Power menu | Suspend (locks first, requires password on resume) / reboot / shutdown / log out / cancel, with confirmation for reboot and shutdown; power button pinned to the far right |
 | Threat map | Click the globe for a Robinson-projection world map with meteor-style DDoS attacks; falls back to simulated data offline |
 | Terminal | Real PTY + `vte`; works with `fastfetch`, `htop` and other ANSI programs. Console apps (`Terminal=true`) launched from the menu run in this shell |
 | X11 apps | Built-in compositor + Xwayland + openbox; drag, edge-resize, minimize / maximize / close; rounded corners, shadows and open animation |
-| Capture | `PrintScreen` full screenshot, `Shift+PrintScreen` interactive region capture, ffmpeg recording with `Super+R` (REC badge in the top bar), plus `--screenshot` / `--record` CLI flags |
-| Settings | Up to 240 FPS, window effects, night light, animated cursor toggle, status-bar layout, lock screen, auto-lock timeout, terminal background & external-terminal switch, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), bitmap cursors (3 styles/sizes), key effects, sound, UI scale |
+| Capture | `PrintScreen` full screenshot, `Shift+PrintScreen` interactive region capture, ffmpeg recording with `Super+R` (REC badge in the top bar), plus `--screenshot` / `--record` CLI flags; a private Xvfb mirror display lets OBS Studio record the full desktop with Display Capture (XSHM) and PulseAudio audio |
+| Login & session | PAM login/unlock/user switching, `Super+L` lock; logout terminates the account's processes, clears windows/terminal/wallpaper and returns to a clean login screen; login starts the systemd user manager with linger, loads locale/`/etc/environment`, runs `xdg-user-dirs-update` and XDG autostart |
+| Settings | Desktop-style settings app: icon sidebar categories (Performance / Interface / Session / Input / Appearance / Icons), rounded cards with descriptions, toggle switches and segmented controls, larger crisp typography with corrected text sampling; up to 240 FPS, window effects, animated cursor, status-bar layout, lock screen, auto-lock, terminal background & external terminal, pointer speed, touchpad scrolling/natural scrolling/tap-to-click, accent colour, wallpaper (add button; PNG/JPG/WEBP/BMP/GIF), bitmap cursors (3 styles/sizes), key effects, sound, UI scale; **custom component icons** (18 slots for status bar, top bar, dock and window buttons; PNG/SVG/JPG/WEBP/BMP/GIF via the settings picker or `blackk-ui --set icon.<slot>=<path>`, live reload on external edits); footer shows resolution/version and two-step Restore Defaults |
 | Login screen | PAM authentication for any system account (root or regular users), editable username + password with user quick-select chips, `Super+L`/`Super+A` to lock; terminals, apps and file browsers run as the signed-in user |
 | i18n | UI follows the system locale (`zh*` → Chinese, otherwise English) |
 
@@ -104,18 +107,34 @@ cargo build --release
 
 Requires Rust 1.85+ (edition 2024).
 
-### Install from the release tarball
+### One-command install from the release tarball (wget + automatic dependencies)
 
 ```bash
-tar xzf blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz
-cd blackk-ui-0.4.0-x86_64-unknown-linux-gnu
-sudo ./install.sh --user "$USER"
+wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.4.0/blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz \
+  && tar xzf blackk-ui.tar.gz \
+  && sudo ./blackk-ui-0.4.0-x86_64-unknown-linux-gnu/install.sh
 ```
 
-`install.sh` accepts `--prefix DIR`, `--user NAME`, `--vt /dev/ttyN`,
-`--card /dev/dri/cardN` and `--no-service`; `./uninstall.sh` removes the unit
-and binary but keeps `~/.config/blackk-ui`. Any systemd distribution works —
-the binary has no runtime dependencies beyond the optional helpers listed below.
+Or use the hosted installer script, which downloads the tarball with `wget`
+and runs the same installer:
+
+```bash
+wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash
+```
+
+By default `install.sh` does everything in one shot: it installs missing
+runtime dependencies with apt/dnf/pacman (Xwayland, openbox, xcompmgr, xdotool,
+Xvfb, xclip, ffmpeg, NetworkManager, PipeWire, CJK fonts, curl, libpam,
+EGL/GLES), stops and disables lightdm/gdm/sddm, removes
+`display-manager.service`, sets `graphical.target` as the default boot target,
+enables BLACK//K as the default graphical desktop and starts the login screen
+immediately (so a reboot goes straight to the BLACK//K user login screen).
+`--install-deps` and `--replace-dm` are still accepted (now default on); use
+`--skip-deps` / `--keep-dm` to opt out. Other options: `--prefix DIR`,
+`--user NAME`, `--vt /dev/ttyN`, `--card /dev/dri/cardN`, `--mode WxH`,
+`--check` and `--no-service`. `sudo /usr/local/bin/blackk-ui-uninstall` (or
+`sudo ./uninstall.sh`) removes the service and binary, restores the replaced
+display manager and previous default target, and keeps `~/.config/blackk-ui`.
 
 ### Command-line settings
 
@@ -123,6 +142,10 @@ the binary has no runtime dependencies beyond the optional helpers listed below.
 blackk-ui --version
 blackk-ui --print-settings
 blackk-ui --set fps_cap=120 terminal_bg=壁纸 sound_pack=复古
+blackk-ui --set pointer_speed=1.5 touchpad_natural=true
+blackk-ui --icons
+blackk-ui --set icon.wifi=icons/wifi.svg icon.gear=/path/gear.png
+blackk-ui --set icon.gear=
 ```
 
 ### Install as a desktop service
@@ -158,16 +181,20 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | `--screenshot <png>` | Save one composited frame and exit (`--screenshot-delay <s>`, default 5) |
 | `--record <mp4>` / `--record-fps <n>` | Record the desktop with ffmpeg while running |
 
-Optional runtime dependencies (features degrade gracefully when missing):
+Runtime dependencies (`./packaging/install.sh --check` verifies them, `./install.sh` installs them automatically):
 
-- `xdotool` — X11 window move/resize
-- `Xwayland`, `openbox`, `xcompmgr` — graphical applications
-- `nmcli` (NetworkManager) — Wi-Fi scan/connect
-- `xfce4-taskmanager` / `gnome-system-monitor` — system task manager
-- `curl` — online threat feed
+- `Xwayland`, `openbox`, `xcompmgr` — graphical applications (required)
+- `xdotool` — X11 window move/resize (required)
+- `dbus-daemon` — session bus, notifications and third-party tray (required)
+- `libpam.so.0`, systemd-logind — login, DRM authorization, VT switch, suspend/resume (required)
+- `xclip` — clipboard bridge between the built-in terminal and X11 apps
+- `Xvfb` — OBS Studio X11 mirror display (`/tmp/blackk-mirror-display`)
+- `ffmpeg` — built-in recording (`Super+R` / `--record`)
+- `nmcli` (NetworkManager) — Wi-Fi scan/connect; pairs with autostarted `nm-applet`
+- `wpctl` / `pactl` / `amixer` + PipeWire/PulseAudio — volume and OBS audio capture
 - `pw-play` / `paplay` / `aplay` / `ffplay` / `mpv` / `play` — UI sound
-- `libpam.so.0` — lock-screen authentication
-- systemd-logind — DRM authorization, VT switch, session pause/resume
+- `xfce4-taskmanager` / `gnome-system-monitor` — system task manager (built-in fallback)
+- `curl` — online threat feed; CJK fonts (`fonts-noto-cjk` etc.) for Chinese text
 
 ---
 
@@ -191,7 +218,9 @@ cargo build --release
 | :--- | :--- | :--- |
 | Black screen / won't start | `journalctl -u blackk-ui -n 100` | Ensure `video` / `input` group access; no other process owns the VT or DRM master |
 | CJK text shows as boxes | `fc-list :lang=zh` | Install `NotoSansCJK`, `DroidSansFallback` or `wqy-microhei` |
-| Graphical apps fail to open | `echo $DISPLAY` | Install `Xwayland`, `openbox`, `xcompmgr`; check `/tmp/blackk-app.log` |
+| Black screen / cannot take over display | `./packaging/install.sh --check` | Ensure a connected `/dev/dri/cardN` exists; the installer replaces lightdm/gdm/sddm and sets `graphical.target` by default; do not keep another X server on the same DRM device |
+| Graphical apps fail to open | `echo $DISPLAY` | Install `Xwayland`, `openbox`, `xcompmgr`; check `/tmp/blackk-app.log` and the "Missing tools" notification after login |
+| OBS capture is black / no display found | `cat /tmp/blackk-mirror-display` | Install `xvfb`; in OBS add Display Capture (XSHM) → Advanced Settings → X Server = file contents (usually `:1`); capture audio via PulseAudio Output |
 | Task manager doesn't open | `pgrep -af taskmanager` | Install a system monitor; inspect `/tmp/blackk-app.log`; the built-in panel is the fallback |
 | Wi-Fi list is empty | `nmcli device` | Make sure a `wifi` device exists; `sudo rfkill unblock wifi`, then hit Refresh |
 | Threat map stays SIMULATED | `curl -I https://radware.com` | No network or missing `curl` — offline fallback is expected |

@@ -209,6 +209,33 @@ impl GpuRenderer {
         self.pixels_per_point = scale.max(0.1);
     }
 
+    pub fn resize(&mut self, width: usize, height: usize) {
+        if width == self.width && height == self.height {
+            return;
+        }
+        self.ctx.make_current();
+        let gl = self.ctx.gl;
+        unsafe {
+            (gl.glBindTexture)(GL_TEXTURE_2D, self.color);
+            (gl.glTexImage2D)(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA8,
+                width as c_int,
+                height as c_int,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                null(),
+            );
+            (gl.glBindTexture)(GL_TEXTURE_2D, 0);
+        }
+        self.width = width;
+        self.height = height;
+        self.raw.resize(width * height * 4, 0);
+        self.frame.resize(width * height, 0);
+    }
+
     pub fn update_textures(&mut self, delta: &TexturesDelta) {
         self.ctx.make_current();
         let gl = self.ctx.gl;

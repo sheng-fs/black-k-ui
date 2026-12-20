@@ -11,12 +11,24 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// One playback device (sink) reported by the audio server.
+#[derive(Clone, Debug, Default)]
+pub struct SinkInfo {
+    /// Backend-specific handle passed to `set-default` (`wpctl` id or Pulse sock name).
+    pub id: String,
+    /// Human-readable device name.
+    pub label: String,
+    pub default: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct AudioState {
     pub available: bool,
     pub volume: u8,
     pub muted: bool,
     pub backend: Option<&'static str>,
+    /// Playback devices and which one is currently the default output.
+    pub sinks: Vec<SinkInfo>,
 }
 
 impl Default for AudioState {
@@ -26,6 +38,7 @@ impl Default for AudioState {
             volume: 50,
             muted: false,
             backend: None,
+            sinks: Vec::new(),
         }
     }
 }
@@ -69,6 +82,7 @@ impl Audio {
             volume: 50,
             muted: false,
             backend: backend.map(Backend::label),
+            sinks: Vec::new(),
         }));
         let mut commands = None;
         let last_set: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -87,12 +101,14 @@ impl Audio {
                             .and_then(|mark| *mark)
                             .is_some_and(|at| at.elapsed() < Duration::from_millis(450));
                         if !racing {
+                            let sinks = query_sinks(backend);
                             if let Some((volume, muted)) = query(backend) {
                                 failures = 0;
                                 if let Ok(mut guard) = slot.lock() {
                                     guard.available = true;
                                     guard.volume = volume;
                                     guard.muted = muted;
+                                    guard.sinks = sinks;
                                 }
                             } else {
                                 // A single missed poll (PipeWire restarting, etc.)
@@ -152,13 +168,22 @@ impl Audio {
         };
         let slot = Arc::clone(&self.state);
         thread::spawn(move || {
-            if let Some((volume, muted)) = query(backend) {
-                if let Ok(mut guard) = slot.lock() {
-                    guard.available = true;
-                    guard.volume = volume;
-                    guard.muted = muted;
+            // The user's PipeWire session may still be starting right after
+            // sign-in; retry briefly before reporting the mixer unavailable.
+            for attempt in 0..6 {
+                if let Some((volume, muted)) = query(backend) {
+                    if let Ok(mut guard) = slot.lock() {
+                        guard.available = true;
+                        guard.volume = volume;
+                        guard.muted = muted;
+                    }
+                    return;
                 }
-            } else if let Ok(mut guard) = slot.lock() {
+                if attempt < 5 {
+                    thread::sleep(Duration::from_millis(400));
+                }
+            }
+            if let Ok(mut guard) = slot.lock() {
                 guard.available = false;
             }
         });
@@ -193,6 +218,46 @@ impl Audio {
         next
     }
 
+    /// Switches the default playback device and returns its label.
+    pub fn cycle_sink(&self) -> Option<String> {
+        let sinks = self.snapshot().sinks;
+        if sinks.len() < 2 {
+            return None;
+        }
+        let current = sinks.iter().position(|sink| sink.default).unwrap_or(0);
+        let next = &sinks[(current + 1) % sinks.len()];
+        self.set_default_sink(&next.id);
+        Some(next.label.clone())
+    }
+
+    /// Selects a playback device by its backend handle.
+    pub fn set_default_sink(&self, id: &str) {
+        let Some(backend) = self.backend else {
+            return;
+        };
+        if !matches!(backend, Backend::Wpctl | Backend::Pactl) {
+            return;
+        }
+        if let Ok(mut mark) = self.last_set.lock() {
+            *mark = Some(Instant::now());
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            for sink in &mut guard.sinks {
+                sink.default = sink.id == id;
+            }
+        }
+        let id = id.to_string();
+        thread::spawn(move || match backend {
+            Backend::Wpctl => {
+                run(&["wpctl", "set-default", &id]);
+            }
+            Backend::Pactl => {
+                run(&["pactl", "set-default-sink", &id]);
+            }
+            Backend::Amixer => {}
+        });
+    }
+
     pub fn toggle_mute(&self) {
         if self.backend.is_none() {
             return;
@@ -217,14 +282,15 @@ fn apply(backend: Backend, command: MixerCommand) {
     match command {
         MixerCommand::Volume(percent) => match backend {
             Backend::Wpctl => {
+                let target = wpctl_sink_target();
                 run(&[
                     "wpctl",
                     "set-volume",
-                    "@DEFAULT_AUDIO_SINK@",
+                    &target,
                     &format!("{:.0}%", percent.min(150)),
                 ]);
                 if percent > 0 {
-                    run(&["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
+                    run(&["wpctl", "set-mute", &target, "0"]);
                 }
             }
             Backend::Pactl => {
@@ -247,12 +313,8 @@ fn apply(backend: Backend, command: MixerCommand) {
         },
         MixerCommand::Mute(muted) => match backend {
             Backend::Wpctl => {
-                run(&[
-                    "wpctl",
-                    "set-mute",
-                    "@DEFAULT_AUDIO_SINK@",
-                    if muted { "1" } else { "0" },
-                ]);
+                let target = wpctl_sink_target();
+                run(&["wpctl", "set-mute", &target, if muted { "1" } else { "0" }]);
             }
             Backend::Pactl => {
                 run(&[
@@ -300,9 +362,8 @@ fn in_path(program: &str) -> bool {
 
 /// Builds a mixer command targeting the signed-in desktop session, so the
 /// root greeter talks to that user's PipeWire/PulseAudio instance.
-fn mixer_command(program: &str, args: &[&str]) -> Command {
+pub(crate) fn session_command(program: &str) -> Command {
     let mut command = Command::new(program);
-    command.args(args);
     if let Some((uid, _, _)) = crate::services::auth::child_identity() {
         let runtime = format!("/run/user/{uid}");
         if std::path::Path::new(&runtime).is_dir() {
@@ -327,17 +388,164 @@ fn mixer_command(program: &str, args: &[&str]) -> Command {
 
 fn run(args: &[&str]) -> Option<String> {
     let (program, rest) = args.split_first()?;
-    let output = mixer_command(program, rest).output().ok()?;
+    let output = session_command(program).args(rest).output().ok()?;
     if !output.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// Resolves the default sink, falling back to the first listed sink when
+/// WirePlumber has not published default-node metadata yet.
+fn wpctl_sink_target() -> String {
+    if run(&["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]).is_some() {
+        return String::from("@DEFAULT_AUDIO_SINK@");
+    }
+    wpctl_sink_id().unwrap_or_else(|| String::from("@DEFAULT_AUDIO_SINK@"))
+}
+
+fn wpctl_sink_id() -> Option<String> {
+    let text = run(&["wpctl", "status"])?;
+    parse_wpctl_sink_id(&text)
+}
+
+/// Lists playback devices from `wpctl status` output.
+fn parse_wpctl_sinks(text: &str) -> Vec<SinkInfo> {
+    let mut in_sinks = false;
+    let mut sinks = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("Sinks:") {
+            in_sinks = true;
+            continue;
+        }
+        if !in_sinks {
+            continue;
+        }
+        let cleaned = trimmed.trim_start_matches(['│', ' ']).trim();
+        if cleaned.is_empty()
+            || !(cleaned.starts_with('*') || cleaned.starts_with(|ch: char| ch.is_ascii_digit()))
+        {
+            break;
+        }
+        let default = cleaned.starts_with('*');
+        let rest = cleaned.trim_start_matches('*').trim();
+        let Some((id, tail)) = rest.split_once('.') else {
+            break;
+        };
+        let id = id.trim();
+        if id.is_empty() || !id.chars().all(|ch| ch.is_ascii_digit()) {
+            break;
+        }
+        let label = tail
+            .split(" [vol:")
+            .next()
+            .unwrap_or(tail)
+            .trim()
+            .to_string();
+        sinks.push(SinkInfo {
+            id: id.to_string(),
+            label: if label.is_empty() {
+                format!("Sink {id}")
+            } else {
+                label
+            },
+            default,
+        });
+    }
+    sinks
+}
+
+/// Builds sink entries from `pactl list short sinks` plus the default name.
+fn parse_pactl_sinks(list: &str, default: &str) -> Vec<SinkInfo> {
+    let default = default.trim();
+    let mut sinks: Vec<SinkInfo> = list
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let _id = cols.next()?.trim();
+            let name = cols.next()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some(SinkInfo {
+                id: name.to_string(),
+                label: name.replace('_', " "),
+                default: name == default,
+            })
+        })
+        .collect();
+    if !sinks.is_empty() && !sinks.iter().any(|sink| sink.default) {
+        sinks[0].default = true;
+    }
+    sinks
+}
+
+fn query_sinks(backend: Backend) -> Vec<SinkInfo> {
+    match backend {
+        Backend::Wpctl => {
+            let Some(status) = run(&["wpctl", "status"]) else {
+                return Vec::new();
+            };
+            let mut sinks = parse_wpctl_sinks(&status);
+            if !sinks.is_empty() && !sinks.iter().any(|sink| sink.default) {
+                sinks[0].default = true;
+            }
+            sinks
+        }
+        Backend::Pactl => {
+            let Some(list) = run(&["pactl", "list", "short", "sinks"]) else {
+                return Vec::new();
+            };
+            let default = run(&["pactl", "get-default-sink"]).unwrap_or_default();
+            parse_pactl_sinks(&list, &default)
+        }
+        Backend::Amixer => Vec::new(),
+    }
+}
+
+/// Extracts the first sink id from `wpctl status` output.
+fn parse_wpctl_sink_id(text: &str) -> Option<String> {
+    let mut in_sinks = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("Sinks:") {
+            in_sinks = true;
+            continue;
+        }
+        if in_sinks {
+            let cleaned = trimmed.trim_start_matches(['│', ' ']).trim();
+            if cleaned.is_empty()
+                || !(cleaned.starts_with('*')
+                    || cleaned.starts_with(|ch: char| ch.is_ascii_digit()))
+            {
+                break;
+            }
+            let token = cleaned
+                .trim_start_matches('*')
+                .split_whitespace()
+                .next()?
+                .trim_end_matches('.');
+            if token.chars().all(|ch| ch.is_ascii_digit()) {
+                return Some(token.to_string());
+            }
+            break;
+        }
+    }
+    None
+}
+
 fn query(backend: Backend) -> Option<(u8, bool)> {
     match backend {
         Backend::Wpctl => {
-            let text = run(&["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])?;
+            let default = run(&["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]);
+            let text = match default {
+                Some(text) => text,
+                None => {
+                    let id = wpctl_sink_id()?;
+                    run(&["wpctl", "get-volume", &id])?
+                }
+            };
             parse_wpctl(&text)
         }
         Backend::Pactl => {
@@ -396,6 +604,28 @@ mod tests {
     fn parses_wpctl() {
         assert_eq!(parse_wpctl("Volume: 0.65"), Some((65, false)));
         assert_eq!(parse_wpctl("Volume: 0.30 [MUTED]"), Some((30, true)));
+    }
+
+    #[test]
+    fn finds_first_wpctl_sink() {
+        let status = "Audio\n ├─ Devices:\n │      49. 内置音频 [alsa]\n │  \n ├─ Sinks:\n │  *   53. 内置音频 模拟立体声 [vol: 0.51]\n │  \n ├─ Sources:\n │  *   54. 内置音频 模拟立体声 [vol: 1.00]\n";
+        assert_eq!(parse_wpctl_sink_id(status).as_deref(), Some("53"));
+        let sinks = parse_wpctl_sinks(status);
+        assert_eq!(sinks.len(), 1);
+        assert_eq!(sinks[0].id, "53");
+        assert_eq!(sinks[0].label, "内置音频 模拟立体声");
+        assert!(sinks[0].default);
+    }
+
+    #[test]
+    fn parses_pactl_sinks() {
+        let list = "51\talsa_output.pci-0000_00_1f.3.analog-stereo\tPipeWire\ts16le 2ch\tRUNNING\n52\tbluez_output.headset\tPipeWire\ts16le 2ch\tSUSPENDED\n";
+        let sinks = parse_pactl_sinks(list, "bluez_output.headset");
+        assert_eq!(sinks.len(), 2);
+        assert_eq!(sinks[0].label, "alsa output.pci-0000 00 1f.3.analog-stereo");
+        assert!(!sinks[0].default);
+        assert!(sinks[1].default);
+        assert_eq!(sinks[1].id, "bluez_output.headset");
     }
 
     #[test]

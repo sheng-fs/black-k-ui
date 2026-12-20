@@ -7,6 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- **Custom component icons**: 18 replaceable HUD icon slots (`logo`, `brand`,
+  `show_desktop`, `wifi`, `volume`, `volume_muted`, `battery`,
+  `battery_charging`, `bell`, `bell_dnd`, `gear`, `power`, `trash`, `home`,
+  `win_min`, `win_max`, `win_close`, `window`) configurable through
+  `icon.<slot>=<path>` in `settings.conf`, `blackk-ui --set`, and the new
+  Settings → Icons page with an image picker; PNG/SVG/JPG/WEBP/BMP/GIF
+  supported, external edits reload automatically.
+- **Settings → Input**: pointer speed presets, touchpad scrolling, natural
+  scrolling and tap-to-click toggles (live-updated to the evdev thread).
+- **Tray output selection**: click the output device name in the tray popup to
+  cycle PipeWire/PulseAudio playback devices.
+- **One-shot installer**: `install.sh` now auto-installs missing dependencies
+  (including CJK fonts, curl, PipeWire, EGL/GLES), replaces the display manager,
+  clears `display-manager.service`, sets `graphical.target` and enables
+  BLACK//K as the default boot desktop; `packaging/install-online.sh` downloads
+  the release tarball with `wget` and runs it in one command.
+
+### Changed
+
+- Redesigned the settings window as a desktop settings app: larger panel,
+  icon sidebar, rounded cards with descriptions, toggle switches, segmented
+  controls and larger crisp proportional typography.
+- **Automatic UI scaling** now uses the 1280×800 design canvas
+  (`min(w/1280, h/800)`, clamped to 1.0–3.0) instead of the old 1080p baseline,
+  so HUD frames and their typography/cards scale together at any resolution.
+- Settings panel sizing and rows adapt to the available logical viewport
+  (compact sidebar and option controls), keeping every tab visible at
+  1280×800.
+- **Live display resize**: the HUD now re-probes the DRM connector (every
+  400 ms) and switches to the new preferred mode when a remote viewer such as
+  QEMU VNC forwards a window resize, resizing the dumb buffer, renderer and
+  mirror display on the fly; Input and Wayland layout follow the new size.
+  Automatic UI scaling then enlarges the whole interface with the window.
+
+### Performance
+
+- **Desktop CPU usage reduced** (idle VM desktop from ~85–93 % of a core down
+  to ~7–10 %): adaptive idle throttling (full speed on input; ≤4 FPS after
+  1.2 s; 1 FPS after 8 s), activity tracking based on real Wayland/terminal
+  frame updates instead of "any window exists", persistent dumb-buffer mapping
+  with `dirty_framebuffer` instead of a full `set_crtc` per frame, scanline
+  rasterizer with incremental edge stepping, fast flat/gradient/texture
+  branches, byte-copy present path, and simplified globe wireframe/atmosphere
+  and keyboard key meshes.
+- **Multi-core software rasterization**: the framebuffer is split into
+  horizontal bands and rendered in parallel across `available_parallelism × 2`
+  scoped threads (up to 16) while preserving primitive/blend order per band;
+  active rendering now spreads evenly over all CPU cores instead of pinning one
+  core at 100 %.
+
+### Fixed
+
+- Fixed software font atlas sampling (half-texel offset) so 1:1 text is sharp
+  instead of blurry.
+- Fixed the settings panel touching the top edge at 1280×800.
+- Resizing the QEMU VNC window no longer leaves the guest stuck at 1280×800
+  with black borders; `SetDesktopSize failed: 4` in TigerVNC logs is QEMU's
+  "request forwarded" status and the guest now reacts to it.
+
+### Removed
+
+- Removed the redundant **Night Light** setting (the desktop is already dark);
+  old `night_light` keys in existing configs are ignored.
+
 ### Planned
 
 - Additional UI translations and fonts

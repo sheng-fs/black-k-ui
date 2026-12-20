@@ -3,8 +3,8 @@
 //! Stored as flat `key=value` lines in `~/.config/blackk-ui/settings.conf`,
 //! written whenever the settings panel changes something.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// One edge of the screen that can host a status bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -102,10 +102,18 @@ pub struct Settings {
     pub dnd: bool,
     /// Lock the session after this many idle minutes (0 disables auto-lock).
     pub auto_lock: u32,
-    /// Warm night-light tint over the desktop.
-    pub night_light: bool,
     /// Active virtual desktop, persisted between sessions.
     pub workspace: u8,
+    /// Relative pointer speed multiplier (0.5x–2.0x).
+    pub pointer_speed: f32,
+    /// Enable two-finger scrolling on touchpads.
+    pub touchpad_scroll: bool,
+    /// Invert touchpad scroll direction (natural scrolling).
+    pub touchpad_natural: bool,
+    /// Tap a touchpad once to click.
+    pub touchpad_tap: bool,
+    /// Custom component icons: slot name -> image path (`icon.<slot>=<path>`).
+    pub icons: BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -141,8 +149,12 @@ impl Default for Settings {
             window_effects: true,
             dnd: false,
             auto_lock: 0,
-            night_light: false,
             workspace: 0,
+            pointer_speed: 1.0,
+            touchpad_scroll: true,
+            touchpad_natural: false,
+            touchpad_tap: true,
+            icons: BTreeMap::new(),
         }
     }
 }
@@ -279,7 +291,6 @@ impl Settings {
                     settings.cursor_animation = value == "true" || value == "1";
                 }
                 "dnd" => settings.dnd = value == "true" || value == "1",
-                "night_light" => settings.night_light = value == "true" || value == "1",
                 "auto_lock" => {
                     if let Ok(v) = value.parse::<u32>() {
                         settings.auto_lock = v.min(60);
@@ -290,7 +301,28 @@ impl Settings {
                         settings.workspace = v.min(3);
                     }
                 }
-                _ => {}
+                "pointer_speed" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        settings.pointer_speed = v.clamp(0.4, 2.5);
+                    }
+                }
+                "touchpad_scroll" => {
+                    settings.touchpad_scroll = value == "true" || value == "1";
+                }
+                "touchpad_natural" => {
+                    settings.touchpad_natural = value == "true" || value == "1";
+                }
+                "touchpad_tap" => {
+                    settings.touchpad_tap = value == "true" || value == "1";
+                }
+                other => {
+                    if let Some(slot) = other.strip_prefix("icon.")
+                        && crate::services::icons::is_slot(slot)
+                        && !value.is_empty()
+                    {
+                        settings.icons.insert(slot.to_string(), value.to_string());
+                    }
+                }
             }
         }
         if !bars_seen && let Some(legacy) = legacy_bar {
@@ -351,8 +383,14 @@ impl Settings {
         text.push_str(&format!("window_effects={}\n", self.window_effects));
         text.push_str(&format!("dnd={}\n", self.dnd));
         text.push_str(&format!("auto_lock={}\n", self.auto_lock));
-        text.push_str(&format!("night_light={}\n", self.night_light));
         text.push_str(&format!("workspace={}\n", self.workspace));
+        text.push_str(&format!("pointer_speed={:.2}\n", self.pointer_speed));
+        text.push_str(&format!("touchpad_scroll={}\n", self.touchpad_scroll));
+        text.push_str(&format!("touchpad_natural={}\n", self.touchpad_natural));
+        text.push_str(&format!("touchpad_tap={}\n", self.touchpad_tap));
+        for (slot, path) in &self.icons {
+            text.push_str(&format!("icon.{slot}={path}\n"));
+        }
         text
     }
 
@@ -417,7 +455,6 @@ impl Settings {
             "cursor_animation" => self.cursor_animation = flag,
             "window_effects" => self.window_effects = flag,
             "dnd" => self.dnd = flag,
-            "night_light" => self.night_light = flag,
             "auto_lock" => {
                 let Ok(v) = value.parse::<u32>() else {
                     return false;
@@ -436,7 +473,28 @@ impl Settings {
             "accent" => self.accent = value.to_string(),
             "dock" => self.dock = value.to_string(),
             "pinned" => self.pinned = value.to_string(),
-            _ => return false,
+            "pointer_speed" => {
+                let Ok(v) = value.parse::<f32>() else {
+                    return false;
+                };
+                self.pointer_speed = v.clamp(0.4, 2.5);
+            }
+            "touchpad_scroll" => self.touchpad_scroll = flag,
+            "touchpad_natural" => self.touchpad_natural = flag,
+            "touchpad_tap" => self.touchpad_tap = flag,
+            other => {
+                let Some(slot) = other.strip_prefix("icon.") else {
+                    return false;
+                };
+                if !crate::services::icons::is_slot(slot) {
+                    return false;
+                }
+                if value.is_empty() || matches!(value, "none" | "默认" | "default") {
+                    self.icons.remove(slot);
+                } else {
+                    self.icons.insert(slot.to_string(), value.to_string());
+                }
+            }
         }
         true
     }
@@ -451,7 +509,10 @@ impl Settings {
             2 => 1.25,
             3 => 1.5,
             4 => 2.0,
-            _ => (height / 800.0).min(width / 1280.0).clamp(0.9, 2.4),
+            // Auto scales the whole interface — panels and their contents —
+            // relative to the 1280×800 design canvas, so enlarging the display
+            // never leaves small content inside oversized frames.
+            _ => (height / 800.0).min(width / 1280.0).clamp(1.0, 3.0),
         }
     }
 
@@ -474,16 +535,6 @@ impl Settings {
             _ => "自动",
         }
         .to_string();
-    }
-
-    /// Delay between frames for the current interactive/idle state.
-    pub fn frame_budget(&self, busy: bool) -> Duration {
-        let fps = if busy {
-            self.fps_cap.max(15)
-        } else {
-            self.idle_fps.max(5)
-        };
-        Duration::from_millis((1000 / fps) as u64)
     }
 
     /// Enabled status bar edges in canonical order, never empty.
@@ -638,6 +689,32 @@ impl Settings {
             4 => 15,
             5 => 30,
             _ => 0,
+        };
+    }
+
+    /// Pointer speed presets: 0.5x, 0.75x, 1.0x, 1.25x, 1.5x, 2.0x.
+    pub fn pointer_speed_index(&self) -> u8 {
+        const PRESETS: [f32; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+        PRESETS
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (self.pointer_speed - **a)
+                    .abs()
+                    .total_cmp(&(self.pointer_speed - **b).abs())
+            })
+            .map(|(index, _)| index as u8)
+            .unwrap_or(2)
+    }
+
+    pub fn set_pointer_speed_index(&mut self, index: u8) {
+        self.pointer_speed = match index {
+            0 => 0.5,
+            1 => 0.75,
+            2 => 1.0,
+            3 => 1.25,
+            4 => 1.5,
+            _ => 2.0,
         };
     }
 }

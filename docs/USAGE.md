@@ -14,13 +14,36 @@ sudo systemctl stop blackk-ui      # 停止，回到普通 TTY
 journalctl -u blackk-ui -f         # 查看日志
 ```
 
+一条命令从发布包自动下载、安装依赖并部署为默认桌面：
+
+```bash
+wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.4.0/blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz \
+  && tar xzf blackk-ui.tar.gz \
+  && sudo ./blackk-ui-0.4.0-x86_64-unknown-linux-gnu/install.sh
+```
+
+也可以使用在线安装脚本（同样只需一条命令，脚本会用 `wget` 下载 tar.gz 并执行安装）：
+
+```bash
+wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash
+```
+
+`install.sh` 默认会一次性完成全部步骤：检测并用 apt/dnf/pacman 自动安装缺失依赖（Xwayland、openbox、xcompmgr、xdotool、xvfb、xclip、ffmpeg、NetworkManager、PipeWire、CJK 字体、curl、libpam 等）、停止并禁用原有 lightdm/gdm/sddm 并移除 `display-manager.service`、设置 `graphical.target` 为默认启动目标、安装并启用 `blackk-ui.service`，重启后直接从引导进入 BLACK//K 用户登录界面。`--replace-dm` / `--install-deps` 仍可显式传入（现已默认开启），用 `--keep-dm` / `--skip-deps` 可关闭对应步骤；`--card` 省略时自动选择 `/sys/class/drm` 中有连接显示器的 `/dev/dri/cardN`（双显卡笔记本很有用）。安装后的 `sudo /usr/local/bin/blackk-ui-uninstall` 会恢复原显示管理器与原默认启动目标。
+
+部署前可先体检（不改动系统）：
+
+```bash
+sudo ./packaging/install.sh --check
+```
+
 手动运行（需本地空闲 VT）：
 
 ```bash
-sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
+sudo ./target/release/blackk-ui --vt /dev/tty1
 ```
 
 - `--seconds 10` 可让程序运行 10 秒后自动退出，适合冒烟测试。
+- `--mode 1920x1080` 可指定显示模式（需连接器支持该分辨率；默认取连接器首选模式，如虚拟机默认为 1280×800）。
 - 切换到其他 VT（如 `Ctrl+Alt+F2`）时，桌面会自动暂停 DRM 输出并释放设备；切回 `tty1` 后恢复，窗口与终端内容会保留。
 
 ## 2. 屏幕布局
@@ -54,9 +77,10 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - **窗口切换器**：按住 `Alt` 再按 `Tab` 打开窗口切换器，重复 `Tab`（`Shift+Tab` 反向）循环，松开 `Alt` 或按 `Enter` 确认，`Esc` 取消；点击列表项也可直接切换。
 - **状态栏**：
   - 左侧开始按钮、显示桌面、工作区 1–4；接着是固定应用图标、任务按钮（只显示应用自己的图标，不显示文字，最小化的显示为暗色）；
-  - 右侧最右为电源按钮，其左是时钟（点击弹出日历），再往左依次为 WiFi、电池/音量（点开系统托盘）、通知铃铛、齿轮（设置）、锁；
+  - 右侧最右为电源按钮，其左是时钟（点击弹出日历），再往左依次为网络、电池/音量（点开系统托盘）、通知铃铛、齿轮（设置），以及第三方托盘图标（铃铛左侧）；
   - 运行中的应用会以小图标出现在系统托盘区，点击即可恢复并聚焦（窗口在其它工作区时会自动切过去）。
-- **剪贴板/输入法以外的文本选择**：终端内鼠标左键拖动即可选择并复制（取决于终端实现）；`Shift+PrintScreen` 进入截图选区。
+- **剪贴板与文本选择**：内置终端内鼠标左键拖动选择文本，选中区域高亮；`Ctrl+Shift+C` 复制到 X11 剪贴板，`Ctrl+Shift+V` 从剪贴板粘贴（依赖 `xclip` 或 `xsel`，可在终端与其他 X11 应用之间互通）；`Shift+PrintScreen` 进入截图选区。
+- **键盘与指针**：完整支持 CapsLock/Ctrl/Shift/Alt；USB/蓝牙键盘和鼠标支持热插拔，无需重启桌面；触控板支持单指移动光标、双指上下滚动和轻点单击（物理左右键仍可用）；指针速度（0.5×–2.0×）、触控板滚动开关、自然滚动与轻点点击可在 设置 → 输入 中调整；键盘布局为 US（美式）。
 - **终端类应用**：`Terminal=true` 的命令行工具（Kali 工具基本都是）不会另开终端窗口，而是在中间这个内置 shell 里运行：点击后会先发一次 `Ctrl-C` 中断当前命令，再执行该工具（例如 `amass -h`）；键盘输入直接进入这个终端。
   - 设置 → 会话 → **终端应用** 切到“外部”，就会用系统里的 `qterminal`（或 `xfce4-terminal` / `konsole` / `xterm` / `gnome-terminal`）另开窗口运行同一条命令；
   - 设置 → 会话 → **终端背景** 可选 默认 / 纯黑 / 磨砂 / 壁纸：磨砂和壁纸会把桌面壁纸垫在终端下面再压暗，纯黑是纯黑底，设置即时生效并写入 `settings.conf`；
@@ -109,11 +133,14 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - **显示桌面**：一键最小化当前工作区的应用窗口，再点一次恢复。
 - **托盘弹窗**（点音量 / 电池图标）：
   - `NETWORK`：默认路由网卡、本机 IP 与实时收发速率；状态栏网络图标按默认路由网卡类型显示有线（RJ45）或 Wi-Fi 图标，无连接时显示带斜杠图标；
-  - `AUDIO`：点左侧喇叭或 `AUDIO` 文字切换静音，拖动滑块（或滚轮）调节音量；底部小字显示检测到的后端（PipeWire / PulseAudio / ALSA）；
-  - `BRIGHTNESS`：拖动滑块调节背光亮度；没有硬件背光时（如虚拟机）自动改用软件调光（覆盖层变暗），标签显示 `BRIGHTNESS · SW`；
+  - 音量区：点左侧喇叭切换静音，拖动滑块（或滚轮）调节音量；右上角显示当前后端与输出设备（如 `PIPEWIRE ⇄ 模拟立体声`），检测到多个输出设备时点击即可循环切换默认输出；底部小字显示检测到的后端（PipeWire / PulseAudio / ALSA）；
+  - 亮度区：拖动滑块调节背光亮度；没有硬件背光时（如虚拟机）自动改用软件调光（覆盖层变暗），并标注软件调光；
   - `POWER`：电池名称、百分比、充/放电状态、剩余时间估计；无电池时显示 `AC POWER`；
-  - `RUNNING // N`：正在运行的应用列表（图标 + 名称，最小化的标 `MIN`，位于其它工作区的标 `WS2` 等），点击某一行会自动切到对应工作区、取消最小化并聚焦该窗口。
+  - `托盘图标 // N`：第三方 StatusNotifierItem / AppIndicator 托盘程序（例如 PortalAutoLogin），点击图标或行即可打开它的 DBusMenu 菜单；
+  - 运行中 // N：正在运行的应用列表（图标 + 名称，最小化的标 `MIN`，位于其它工作区的标 `WS2` 等），点击某一行会自动切到对应工作区、取消最小化并聚焦该窗口。
   - 再次点击托盘、点击别处或按 `Esc` 关闭。
+- **第三方托盘图标**：登录时会在私有会话总线上注册 `org.kde.StatusNotifierWatcher`，支持 GTK3 + AppIndicator 托盘程序。有菜单的程序左键点击弹出菜单，没有菜单的程序左键触发 `Activate`、右键触发 `ContextMenu`；图标显示在状态栏右侧（铃铛左边），并同步列在托盘弹窗中。
+- **登录自启动**：切换用户/登录后会按 freedesktop 规范读取 `$XDG_CONFIG_HOME/autostart`（默认 `~/.config/autostart`）和 `$XDG_CONFIG_DIRS/autostart`（默认 `/etc/xdg/autostart`），跳过 `Hidden=true`、`X-GNOME-Autostart-enabled=false`、`OnlyShowIn`/`NotShowIn` 不匹配以及 `TryExec` 缺失的项目；`Terminal=true` 的条目会在终端中打开。
 - **状态栏图标**：网络图标随默认路由网卡显示有线或 Wi-Fi；音量图标随实际音量/静音状态变化（无音频后端显示斜杠）；电池图标按电量填充，低电量变黄/红，充电时显示闪电。
 - **日历弹窗**（点时钟）：显示当前月份、周一开头的日历网格与今天高亮，`<` / `>` 翻月。
 - **WiFi 面板**（点网络图标）：
@@ -121,18 +148,18 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
   - 点击加密网络 → 输入密码后按 `Enter` 或点“连接”；开放网络直接连接；
   - 提供“刷新 / 断开 / 关闭”，面板打开时每 12 秒自动扫描一次；
   - 底层使用 NetworkManager（`nmcli`）；无无线设备时显示 `未发现无线网络`。
-- **通知中心**（点铃铛）：按时间倒序列出最近 40 条消息（应用启动、WiFi 连接结果、进程结束、锁屏等），支持滚轮滚动、`清空 CLEAR` 与“关闭”；未读消息在铃铛上显示黄点。
+- **通知中心**（点铃铛）：按时间倒序列出最近 40 条消息（应用启动、WiFi 连接结果、进程结束、锁屏等），支持滚轮滚动、`清空` 与“关闭”；未读消息在铃铛上显示黄点。
 - **系统托盘**：状态栏右侧的小图标区显示正在运行且能匹配到应用的窗口，点击即恢复/聚焦（含自动切换工作区）。
-- **通知中心底部**：`清空 CLEAR` 清空消息，`免打扰 DND` 切换免打扰，`关闭` 收起面板。
-- **顶部栏**：会话用户首字母、主机、DRM/KMS、TTY、当前工作区 `WS n/4`，以及 `DND` / `NIGHT` 状态标记。
+- **通知中心底部**：`清空` 清空消息，`免打扰` 切换免打扰，`关闭` 收起面板。
+- **顶部栏**：会话用户首字母、主机、DRM/KMS、TTY、当前工作区 `WS n/4`，以及 `DND` 状态标记。
 - **电源菜单**（点最右侧电源图标）：
-  - 挂起 → `systemctl suspend`
+  - 挂起 → 先锁定会话再执行 `systemctl suspend`，唤醒后需要输入密码解锁
   - 重启 → `systemctl reboot`（需要再点一次“确认”）
   - 关机 → `systemctl poweroff`（需要再点一次“确认”）
-  - 注销 → `loginctl terminate-user $USER`，随后桌面服务重新启动
+  - 注销 → `loginctl terminate-user <用户>`，停止该用户进程与用户级服务，清空窗口/终端/文件/壁纸/通知并使用户管理器停止 linger，然后回到干净的系统登录界面（再次登录会重新加载设置、终端并执行自启动）
   - 取消 → 关闭菜单
 
-  关机 / 重启会先弹出 `POWER // CONFIRM` 二次确认，避免误触直接断电。
+  关机 / 重启会先弹出 `电源 // 确认` 二次确认，避免误触直接断电。锁屏界面切换到其他用户时会先终止上一个用户在本机运行的进程，避免多个会话互相抢占资源。
 
 ## 6. 任务管理器
 
@@ -140,7 +167,7 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 
 - 优先查找 `xfce4-taskmanager`，其次 `gnome-system-monitor`、`plasma-systemmonitor`、`ksysguard`、`lxtask`；都没有（或启动即崩溃）时使用下面的内置面板。
 - 启动系统任务管理器时会使用 `/tmp/blackk-gtk` 下的最小 GTK 配置（Adwaita 图标/主题）并清除继承的能力位，避免部分发行版的 SVG 图标加载器与 bubblewrap 冲突。
-- 内置回退面板（`SYSTEM // TASK MANAGER`）：
+- 内置回退面板（`任务 // 系统任务管理器`）：
   - 进程按 CPU 占用从高到低排序，列出 `PID`、`NAME`、`CPU%`、`MEM`；
   - 顶部显示进程总数、平均 CPU、内存占用与时间；
   - 滚轮滚动列表，点击某一行选中（左侧绿条 + 高亮），再点一次取消；
@@ -150,19 +177,19 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 
 ## 7. 设置面板
 
-`Super + K` 或齿轮按钮打开，分为四页：
+`Super + K` 或齿轮按钮打开，采用桌面设置应用布局：左侧带图标的分类栏（性能 / 界面 / 会话 / 输入 / 外观 / 图标），右侧为带标题说明、圆角卡片、开关和分段按钮的内容区；面板底部显示配置文件路径、分辨率版本与快捷键提示，左下角 **恢复默认设置** 需连续点击两次确认，重置全部偏好并立即生效。
 
 ### 性能
-- **帧率上限**：30 / 45 / 60 / 120 / 144 / 240 FPS，交互（打字、拖动、有应用窗口）时生效。
-- **空闲帧率**：15 / 20 / 30 FPS，桌面静止时使用，降低 CPU 占用。
+- **帧率上限**：30 / 45 / 60 / 120 / 144 / 240 FPS，交互（打字、拖动、应用窗口刷新）时生效。
+- **空闲帧率**：桌面静止时不再持续满速重绘：停止输入 1.2 秒内保持交互帧率，随后降到 ≤4 FPS，静止 8 秒后降到 1 FPS（仅维持时钟/遥测等低频更新）；任意鼠标、键盘、终端输出或应用新帧都会立即恢复到交互帧率，显著降低软件渲染时的 CPU 占用。
+- **多核渲染**：软件渲染会把屏幕切成水平条带并分摊到所有可用 CPU 核心并行光栅化，活动时各核心均衡分担，不再把单个核心占满；渲染结果与单线程逐像素一致。
 - **窗口特效**：开关圆角、投影与窗口开启动画。
-- **夜间模式**：开 / 关，叠加暖色护眼滤镜（顶栏显示 `NIGHT`）。
 - **光标动态**：开 / 关，控制位图光标的呼吸光晕、缩放/方向脉冲与文本光标闪烁动画（关闭后固定显示第一帧）。
 
 ### 界面
-- **状态栏**：勾选显示在 上 / 下 / 左 / 右（至少保留一条）。
-- **固定应用**：三列可滚动网格，勾选要固定到状态栏的应用。
-- **光标大小 / 光标样式**：调整软件光标。
+- **状态栏**：选择显示在 上 / 下 / 左 / 右（可多选，至少保留一条）。
+- **光标大小**：小 / 中 / 大。
+- **固定应用**：三列可滚动网格，点击应用即可固定到状态栏；右上角显示滚动页码。
 
 ### 会话
 - **启动时锁定桌面**：开机自动进入登录界面。
@@ -170,12 +197,19 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - **终端背景 / 壁纸透明度 / 音效风格**：与终端、声音相关的选项。
 - **自动锁屏**：关 / 1m / 5m / 10m / 15m / 30m，无任何键盘、鼠标操作达到设定时间后自动锁定会话。
 - **立即锁定**：直接回到登录界面。
+- 底部显示 OBS 屏幕采集镜像的 X Server 号（`/tmp/blackk-mirror-display`，通常为 `:1`）。
+
+### 输入
+- **指针速度**：0.5× / 0.75× / 1.0× / 1.25× / 1.5× / 2.0×，同时作用于鼠标与触控板移动。
+- **触控板滚动**：开 / 关，控制双指上下滚动。
+- **自然滚动**：开 / 关，反转触控板滚动方向（内容跟随手指）。
+- **轻点点击**：开 / 关，控制轻点触控板是否触发单击。
+- 下方提示触控板、终端选区和输入法环境变量的配置方式。
 
 ### 外观
 - **强调色**：绿色 / 青色 / 蓝色 / 琥珀 / 品红（整机面板、光标、图表同步变化）。
 - **壁纸**：自动列出 `~/Pictures`、`~/Downloads`、`~/Desktop`（含中文目录名）中最多 6 张图片，可选“无”；每张壁纸显示为裁切后的缩略图卡片，当前壁纸带高亮描边；点“＋ 添加壁纸”会打开内置图片浏览器（同样带缩略图），可以逐级浏览整个文件系统，支持 PNG / JPG / JPEG / WEBP / BMP / GIF，点击图片立即应用并写入配置。壁纸会被压暗以保持 HUD 可读性。
 - **虚拟键盘**：开 / 关。
-- **光标大小**：小 / 中 / 大。
 - **光标样式**：默认（空心箭头）/ 白色 / 实心。
 - **按键动效**（键帽为近黑底 + 高亮绿描边 + 明亮绿字，按下时整键变绿）：
   - `标准`：按下立即填充，松开后淡出；
@@ -183,7 +217,14 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
   - `流光`：一波高亮在键盘上扫过，叠加按键高亮；
   - `关闭`：不做动画。
 - **音效**：开 / 关（点击、按键、开关的短音效，按系统语言无关的合成音）。
-- **界面缩放**：`自动` / `100%` / `125%` / `150%` / `200%`。自动模式按物理分辨率相对 1280×800 设计画布计算缩放，高分屏上保持同样的可读密度；切换后立即生效。
+- **界面缩放**：`自动` / `100%` / `125%` / `150%` / `200%`。自动模式以 1280×800 为设计画布按 `min(宽/1280, 高/800)` 等比缩放（1280×800 为 100%，1920×1080 约 135%，3840×2160 约 270%），外框与内部字体、卡片同步放大；切换后立即生效。
+- **运行时跟随 VNC 窗口尺寸**：在 QEMU/virtio-gpu 虚拟机中拖动或最大化 VNC 客户端窗口时，服务端会转发 `SetDesktopSize` 请求（TigerVNC 日志里的 `SetDesktopSize failed: 4` 是 QEMU 的 “Request forwarded”，并非失败），HUD 每 400 ms 探测连接器并自动切换到新的首选分辨率，外框与内容随窗口同步放大；`--mode WxH` 可固定分辨率并关闭自动跟随。
+
+### 图标
+- 以两列网格列出所有可自定义的组件图标（启动徽标、顶栏标识、显示桌面、网络、音量/静音、电池/充电、通知/免打扰、设置、电源、回收站、主目录、窗口最小化/最大化/关闭、通用窗口），已覆盖的图标会高亮显示文件名和 **清除** 按钮。
+- 点击任意组件打开内置图片选择器（默认从 `~/.config/blackk-ui/icons/` 开始，若目录不存在则从主目录开始），支持 PNG / SVG / JPG / JPEG / WEBP / BMP / GIF，点击图片立即应用并写入 `settings.conf`；点 **清除** 恢复系统绘制的默认图标。
+- 图标按原始宽高比缩放居中，保留图片自身颜色；因此可以用任意彩色或单色 SVG/PNG 替换。
+- 也可以不打开设置面板，直接编辑配置或用命令修改（见下方“自定义组件图标”），桌面会在约 1 秒内自动重载图标并弹出提示。
 
 ## 8. 地球仪与威胁地图
 
@@ -234,11 +275,55 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 | `terminal_alpha` | 内置终端壁纸透明度（5–100，%） | `40` |
 | `cursor_animation` | 位图光标动态（光晕/脉冲/闪烁） | `true` / `false` |
 | `window_effects` | 窗口圆角、投影与开启动画 | `true` / `false` |
-| `night_light` | 夜间暖色滤镜 | `true` / `false` |
 | `dnd` | 免打扰模式（不弹出通知浮窗、不计数） | `true` / `false` |
 | `auto_lock` | 空闲自动锁屏时间（分钟，0 关闭） | `0` / `1` / `5` / `10` / `15` / `30` |
 | `workspace` | 上次使用的工作区（0–3） | `0` |
 | `ui_scale` | 界面缩放 | `自动` / `100%` / `125%` / `150%` / `200%` |
+| `pointer_speed` | 指针速度倍率（0.4–2.5） | `1.0` / `1.5` |
+| `touchpad_scroll` | 触控板双指滚动 | `true` / `false` |
+| `touchpad_natural` | 触控板自然滚动（反向） | `true` / `false` |
+| `touchpad_tap` | 触控板轻点点击 | `true` / `false` |
+| `icon.<组件>` | 自定义组件图标图片路径（空值表示使用默认图标） | `icon.wifi=icons/wifi.svg` |
+
+### 自定义组件图标
+
+组件图标通过 `icon.<槽位>=<路径>` 配置，路径支持绝对路径、`~/...`、`$HOME/...`，相对路径相对于配置目录 `~/.config/blackk-ui/`。推荐把图标放在 `~/.config/blackk-ui/icons/` 下。
+
+可用的槽位（`blackk-ui --icons` 可随时列出当前值）：
+
+| 槽位 | 组件 |
+| --- | --- |
+| `logo` | 状态栏左上角启动徽标（默认 Kali 图标） |
+| `brand` | 顶栏 `BLACK//K` 标识 |
+| `show_desktop` | 显示桌面按钮 |
+| `wifi` | 状态栏网络图标（有线/Wi-Fi 共用） |
+| `volume` / `volume_muted` | 音量 / 静音图标 |
+| `battery` / `battery_charging` | 电池 / 充电电池图标 |
+| `bell` / `bell_dnd` | 通知 / 免打扰图标 |
+| `gear` | 设置齿轮 |
+| `power` | 电源按钮（状态栏与电源菜单共用入口图标） |
+| `trash` / `home` | 应用栏回收站 / 主目录快捷方式 |
+| `win_min` / `win_max` / `win_close` | 应用窗口右上角最小化 / 最大化 / 关闭按钮 |
+| `window` | 未匹配到应用图标时的通用窗口图标 |
+
+```bash
+# 查看所有槽位与当前覆盖
+blackk-ui --icons
+
+# 命令行设置（可一次设置多个；运行中的桌面会自动重载）
+blackk-ui --set icon.wifi=icons/wifi.svg icon.gear=/home/me/pics/gear.png
+
+# 清除某个覆盖，恢复默认图标
+blackk-ui --set icon.gear=
+
+# 也可以直接写配置文件
+echo 'icon.brand=icons/brand.svg' >> ~/.config/blackk-ui/settings.conf
+```
+
+- 图片格式：PNG / SVG / JPG / JPEG / WEBP / BMP / GIF；SVG 会栅格化到 64px，位图超过 256px 会自动缩小。
+- 覆盖 `volume_muted` / `battery_charging` / `bell_dnd` 时可单独替换对应状态，未设置时回退到该组件的普通图标（如 `volume`、`battery`、`bell`）。
+- 加载失败会在 `journalctl -u blackk-ui` 中输出 `[icons] cannot load icon.<槽位>`，桌面继续显示默认图标；在设置 → 图标 里会保留原值，可点 **清除** 或 `--set icon.<槽位>=` 重置。
+- `设置 → 图标` 页面与 `恢复默认` 都会更新同一份配置；外部修改文件后桌面约 1 秒内生效，无需重启服务。
 
 其他目录：
 
@@ -259,6 +344,12 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 **图形应用（Firefox 等）打不开**
 - 需要安装 `Xwayland`、`openbox`、`xcompmgr`。
 
+**OBS 录屏黑屏 / 找不到可采集的屏幕**
+- HUD 会额外启动一个 Xvfb 镜像显示（默认 `:1`，实际值见 `/tmp/blackk-mirror-display`，需要安装 `xvfb`），把合成后的完整桌面逐帧写入该 X 显示。
+- OBS 中依次添加 **屏幕采集 (XSHM)** → 打开 **高级设置** → **X Server** 填 `/tmp/blackk-mirror-display` 里的值（通常为 `:1`），**Display** 选 `0` 即可看到完整 HUD 桌面。
+- 声音在 OBS 中添加 **音频输出采集 (PulseAudio)** 即可（HUD 启动的 OBS 已指向登录用户的 `/run/user/<uid>`，通过 PipeWire-Pulse / PulseAudio 采集）。
+- OBS 的 Wayland / PipeWire 屏幕采集（xdg-desktop-portal ScreenCast）仍不可用；请使用上面的 XSHM 屏幕采集。
+
 **拖动窗口边缘后内容不缩放**
 - 依赖 `xdotool`；确认 `xdotool windowsize <id> <w> <h>` 可正常执行。
 
@@ -274,5 +365,25 @@ sudo ./target/release/blackk-ui --vt /dev/tty1 --card /dev/dri/card0
 - 音效由程序合成到 `~/.cache/blackk-ui/sfx`，再通过 `pw-play` / `paplay` / `aplay` 等播放；缺少播放器或没有声卡时静默。
 - 虚拟机已在 `run-vm.sh` 中配置 Intel HDA 声卡并桥接到宿主机 PipeWire（`-audiodev pa`）；若无声音，检查宿主机音量、`wpctl status` 中的 Sink，以及虚拟机内 `wpctl status` 是否检测到“内置音频”。
 
+**自定义图标没生效 / 仍是默认图标**
+- 运行 `blackk-ui --icons` 检查槽位名和路径是否正确；相对路径相对于 `~/.config/blackk-ui/`（例如 `icons/wifi.svg`）。
+- 确认图片是 PNG / SVG / JPG / JPEG / WEBP / BMP / GIF 之一，并能正常打开；查看 `journalctl -u blackk-ui | grep icons` 是否有加载错误。
+- 用 `blackk-ui --set icon.<槽位>=<路径>` 修改后等待约 1 秒，桌面会自动重载并弹出“已应用外部图标配置”提示。
+
 **鼠标不动 / 光标卡住**
 - 确认输入设备在 `/dev/input/event*` 且属于 `input` 组；VNC 环境下需要 VMMouse 绝对坐标支持。
+- 热插拔设备会在约 1.5 秒内自动发现；如果新接的键盘/鼠标仍无效，查看日志 `journalctl -u blackk-ui | grep input`。
+
+**登录后所有图形应用都打不开**
+- 查看日志和通知中心中的“依赖缺失”提示，或执行 `./packaging/install.sh --check`；常见原因是缺 `Xwayland`、`openbox`、`xcompmgr`、`xdotool`。
+- 若系统原本运行 Xorg/lightdm，安装器默认会自动停止并禁用原显示管理器、移除 `display-manager.service` 并设置 `graphical.target` 为默认目标；重新安装或执行 `sudo /usr/local/bin/blackk-ui-uninstall` 可恢复原有显示管理器。
+
+## 12. 已知限制
+
+- 仅支持单个 DRM 显示器/连接器与单一 X11（Xwayland）显示；暂无多显示器布局、分辨率/旋转图形设置界面（可用 `--mode WxH` 启动，或 `--set ui_scale=...` 调 UI 缩放）。
+- 未实现 xdg-desktop-portal ScreenCast/ScreenShare；Firefox 等浏览器共享屏幕不可用，但 OBS 可使用上面的 Xvfb 镜像 + XSHM 屏幕采集。
+- 第三方应用仅支持 X11（通过 Xwayland），原生 Wayland 客户端与 Flatpak portal 集成不可用。
+- 自定义图标针对 HUD 自身的 18 个组件槽位（见 设置 → 图标 / `icon.<槽位>`）；应用图标仍来自 `.desktop` 与系统图标主题。
+- 没实现 libinput 手势（三指/四指手势、触控板加速度曲线）；触控板提供基础移动、双指滚动、自然滚动、轻点点击，指针速度与触控板开关可在 设置 → 输入 中调整。
+- 键盘布局固定为 US，未实现多布局切换与 XKB 键位；输入法取决于 `/etc/environment` 中的 `GTK_IM_MODULE`/`QT_IM_MODULE` 变量及自启动的 fcitx/ibus。
+- 没有图形化的麦克风切换、蓝牙/打印机设置界面；多输出设备可在状态栏托盘弹窗点击输出设备名循环切换（PipeWire/PulseAudio），蓝牙/打印机可通过已支持的第三方托盘程序（如 `nm-applet`、`blueman-applet`）或系统命令行工具管理。

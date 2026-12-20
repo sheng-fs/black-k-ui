@@ -107,7 +107,9 @@ impl Sound {
             return;
         }
         std::thread::spawn(move || {
-            let mut command = Command::new(&player);
+            // Play through the signed-in user's audio session so effects honour
+            // the volume/mute controlled by the tray slider.
+            let mut command = crate::services::audio::session_command(&player);
             match player.as_str() {
                 "ffplay" => {
                     command.args(["-nodisp", "-autoexit", "-loglevel", "quiet"]);

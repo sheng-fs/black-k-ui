@@ -4,6 +4,7 @@
 //! above the surface, and every established remote connection is plotted as a
 //! green meteor arcing away from the local position.
 
+use egui::epaint::{Mesh, Vertex};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
 use crate::app::theme::THEME;
@@ -27,7 +28,11 @@ pub fn draw_globe(
     peers: &[Peer],
     cursor: Option<Pos2>,
 ) {
-    let inner = panel(painter, rect, "GLOBE // NETWATCH");
+    let inner = panel(
+        painter,
+        rect,
+        crate::app::i18n::tr("地球 // 网络监视", "GLOBE // NETWATCH"),
+    );
     if inner.height() < 40.0 {
         return;
     }
@@ -63,7 +68,11 @@ pub fn draw_globe(
             format!("{} {}", fix.source, clamp_text(&fix.label, 14)),
             THEME.accent,
         ),
-        None => ("LOCATING…".to_string(), "WAIT".to_string(), THEME.muted),
+        None => (
+            crate::app::i18n::tr("定位中…", "LOCATING…").to_string(),
+            crate::app::i18n::tr("等待", "WAIT").to_string(),
+            THEME.muted,
+        ),
     };
     painter.text(
         pos2(inner.min.x, inner.max.y - 1.0),
@@ -75,7 +84,10 @@ pub fn draw_globe(
     painter.text(
         pos2(inner.max.x, inner.max.y - 1.0),
         Align2::RIGHT_BOTTOM,
-        format!("{tag} · {} PEERS", peers.len()),
+        crate::app::i18n::pick(
+            format!("{tag} · {} 节点", peers.len()),
+            format!("{tag} · {} PEERS", peers.len()),
+        ),
         FontId::monospace(8.0),
         if peers.is_empty() {
             THEME.muted
@@ -94,7 +106,7 @@ pub fn draw_globe(
         painter.text(
             pos2(inner.max.x - 2.0, inner.min.y + 1.0),
             Align2::RIGHT_TOP,
-            "OPEN ▸ THREAT MAP",
+            crate::app::i18n::tr("打开 ▸ 威胁地图", "OPEN ▸ THREAT MAP"),
             FontId::monospace(6.5),
             with_alpha(THEME.accent, 200.0),
         );
@@ -106,6 +118,11 @@ pub fn draw_globe(
 fn draw_land(painter: &Painter, cx: f32, cy: f32, r: f32, spin: f32) {
     let mut points = Vec::with_capacity(64);
     for polygon in land::LAND {
+        // Sub-5-point islets are far below one pixel on the HUD globe; skip
+        // them instead of tessellating hundreds of invisible strokes.
+        if polygon.len() < 6 {
+            continue;
+        }
         points.clear();
         for (lon, lat) in polygon.iter() {
             points.push(project(*lat, *lon, spin));
@@ -120,60 +137,122 @@ fn draw_land(painter: &Painter, cx: f32, cy: f32, r: f32, spin: f32) {
             cy,
             r,
             Color32::from_rgb(60, 190, 130),
-            (150.0, 26.0),
+            (150.0, 0.0),
         );
     }
 }
 
 /// Faint body plus layered limb glow so the sphere reads as a volume.
 fn draw_atmosphere(painter: &Painter, cx: f32, cy: f32, r: f32, time: f32) {
-    painter.circle_filled(
-        pos2(cx, cy),
+    let center = pos2(cx, cy);
+    let mut mesh = Mesh::default();
+    push_disc(
+        &mut mesh,
+        center,
         r,
         Color32::from_rgba_unmultiplied(7, 34, 22, 120),
+        28,
     );
     // Terminator-side shading: a slightly offset darker disc.
-    painter.circle_filled(
+    push_disc(
+        &mut mesh,
         pos2(cx + r * 0.16, cy + r * 0.10),
         r * 0.97,
         Color32::from_rgba_unmultiplied(0, 0, 0, 24),
+        24,
     );
     for step in 0..4 {
         let alpha = 26.0 - step as f32 * 5.0;
-        painter.circle_stroke(
-            pos2(cx, cy),
+        push_ring(
+            &mut mesh,
+            center,
             r + 1.5 + step as f32 * 2.0,
-            Stroke::new(1.0, with_alpha(THEME.accent, alpha)),
+            1.0,
+            with_alpha(THEME.accent, alpha),
+            40,
         );
     }
     let pulse = (time * 0.7).sin() * 0.5 + 0.5;
-    painter.circle_stroke(
-        pos2(cx, cy),
+    push_ring(
+        &mut mesh,
+        center,
         r + 7.0 + pulse * 2.0,
-        Stroke::new(1.0, with_alpha(THEME.accent, 18.0)),
+        1.0,
+        with_alpha(THEME.accent, 18.0),
+        40,
     );
-    painter.circle_stroke(
-        pos2(cx, cy),
+    push_ring(
+        &mut mesh,
+        center,
         r,
-        Stroke::new(1.0, Color32::from_rgba_unmultiplied(47, 163, 107, 130)),
+        1.0,
+        Color32::from_rgba_unmultiplied(47, 163, 107, 130),
+        48,
     );
+    painter.add(Shape::mesh(mesh));
+}
+
+fn push_disc(mesh: &mut Mesh, center: Pos2, radius: f32, color: Color32, segments: usize) {
+    let base = mesh.vertices.len() as u32;
+    mesh.vertices.push(Vertex::untextured(center, color));
+    for step in 0..segments {
+        let angle = step as f32 / segments as f32 * TAU;
+        mesh.vertices.push(Vertex::untextured(
+            center + vec2(angle.cos(), angle.sin()) * radius,
+            color,
+        ));
+    }
+    for step in 0..segments {
+        let next = (step + 1) % segments;
+        mesh.indices
+            .extend_from_slice(&[base, base + 1 + step as u32, base + 1 + next as u32]);
+    }
+}
+
+fn push_ring(
+    mesh: &mut Mesh,
+    center: Pos2,
+    radius: f32,
+    width: f32,
+    color: Color32,
+    segments: usize,
+) {
+    let outer = radius + width * 0.5;
+    let inner = (radius - width * 0.5).max(0.0);
+    for step in 0..segments {
+        let a0 = step as f32 / segments as f32 * TAU;
+        let a1 = (step + 1) as f32 / segments as f32 * TAU;
+        let d0 = vec2(a0.cos(), a0.sin());
+        let d1 = vec2(a1.cos(), a1.sin());
+        let base = mesh.vertices.len() as u32;
+        for point in [
+            center + d0 * outer,
+            center + d1 * outer,
+            center + d1 * inner,
+            center + d0 * inner,
+        ] {
+            mesh.vertices.push(Vertex::untextured(point, color));
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
 }
 
 fn draw_grid(painter: &Painter, cx: f32, cy: f32, r: f32, spin: f32) {
-    let mut points = Vec::with_capacity(49);
-    for meridian in 0..16 {
+    let mut points = Vec::with_capacity(17);
+    for meridian in 0..12 {
         points.clear();
-        let lon = meridian as f32 * 22.5;
-        for step in 0..=48 {
-            let lat = -90.0 + step as f32 * 3.75;
+        let lon = meridian as f32 * 30.0;
+        for step in 0..=16 {
+            let lat = -90.0 + step as f32 * 11.25;
             points.push(project(lat, lon, spin));
         }
         draw_curve(painter, &points, cx, cy, r, 96.0, 22.0);
     }
-    for lat in [-80.0, -60.0, -40.0, -20.0, 0.0, 20.0, 40.0, 60.0, 80.0] {
+    for lat in [-60.0, -30.0, 0.0, 30.0, 60.0] {
         points.clear();
-        for step in 0..=48 {
-            let lon = step as f32 * 7.5;
+        for step in 0..=16 {
+            let lon = step as f32 * 22.5;
             points.push(project(lat, lon, spin));
         }
         let front = if lat == 0.0 { 130.0 } else { 85.0 };
@@ -227,11 +306,11 @@ fn draw_orbits(painter: &Painter, cx: f32, cy: f32, r: f32, time: f32) {
         },
     ];
 
-    let mut points = Vec::with_capacity(97);
+    let mut points = Vec::with_capacity(33);
     for orbit in &orbits {
         points.clear();
-        for step in 0..=96 {
-            let angle = step as f32 / 96.0 * TAU;
+        for step in 0..=32 {
+            let angle = step as f32 / 32.0 * TAU;
             points.push(orbit_point(angle, orbit.incline, orbit.radius));
         }
         draw_curve_colored(painter, &points, cx, cy, r, orbit.tone, (40.0, 12.0));
@@ -284,7 +363,7 @@ fn draw_marker(painter: &Painter, cx: f32, cy: f32, r: f32, spin: f32, time: f32
     painter.text(
         point + vec2(6.0, -5.0),
         Align2::LEFT_BOTTOM,
-        "LOC",
+        crate::app::i18n::tr("位置", "LOC"),
         FontId::monospace(7.0),
         THEME.warn,
     );
@@ -461,20 +540,35 @@ pub(crate) fn draw_curve_colored(
     let mut run: Vec<Pos2> = Vec::new();
     let mut run_front = true;
     let mut started = false;
+    // The coastline data has sub-pixel density on a small HUD globe; dropping
+    // points closer than ~1 physical pixel avoids thousands of useless stroke
+    // triangles (the largest single CPU cost on the desktop).
+    const MIN_STEP: f32 = 3.2;
 
     for &(x, y, z) in points {
         let front = z > 0.0;
+        let p = pos2(cx + r * x, cy - r * y);
         if !started {
             started = true;
             run_front = front;
-        } else if front != run_front {
+            run.push(p);
+            continue;
+        }
+        if front != run_front {
             if let Some(&last) = run.last() {
                 run.push(last);
             }
             flush(painter, &mut run, run_front, tone, front_alpha, back_alpha);
             run_front = front;
+            run.push(p);
+            continue;
         }
-        run.push(pos2(cx + r * x, cy - r * y));
+        let too_close = run
+            .last()
+            .is_some_and(|last| (*last - p).length_sq() < MIN_STEP * MIN_STEP);
+        if !too_close {
+            run.push(p);
+        }
     }
     if started {
         flush(painter, &mut run, run_front, tone, front_alpha, back_alpha);
@@ -489,16 +583,40 @@ fn flush(
     front_alpha: f32,
     back_alpha: f32,
 ) {
-    if run.len() >= 2 {
-        let alpha = if front { front_alpha } else { back_alpha };
-        let points = std::mem::take(run);
-        painter.add(Shape::line(
-            points,
-            Stroke::new(1.0, with_alpha(tone, alpha)),
-        ));
-    } else {
+    if run.len() < 2 {
         run.clear();
+        return;
     }
+    let alpha = if front { front_alpha } else { back_alpha };
+    if alpha <= 0.01 {
+        run.clear();
+        return;
+    }
+    let color = with_alpha(tone, alpha);
+    // Build plain 1-pixel quads instead of egui's feathered stroke tessellation:
+    // the wireframe globe has hundreds of tiny segments, and feathering expands
+    // each one into several gradient triangles.
+    let mut mesh = Mesh::default();
+    for pair in run.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let delta = b - a;
+        let len = delta.length();
+        if len < 0.05 {
+            continue;
+        }
+        let normal = vec2(-delta.y, delta.x) * (0.55 / len);
+        let base = mesh.vertices.len() as u32;
+        for point in [a + normal, b + normal, b - normal, a - normal] {
+            mesh.vertices.push(Vertex::untextured(point, color));
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    if !mesh.vertices.is_empty() {
+        painter.add(Shape::mesh(mesh));
+    }
+    run.clear();
 }
 
 fn with_alpha(color: Color32, alpha: f32) -> Color32 {

@@ -6,13 +6,16 @@ use std::io::{Read, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use egui::{Align2, Color32, FontId, Painter, Rect, Stroke, pos2, vec2};
+use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::app::theme::THEME;
 use crate::modules::files::home_dir;
 use crate::ui::components::panel::panel;
 use screen::{Color, Screen, Style};
+
+const CELL_W: f32 = 6.6;
+const CELL_H: f32 = 15.0;
 
 pub struct Terminal {
     master: Box<dyn MasterPty + Send>,
@@ -23,6 +26,9 @@ pub struct Terminal {
     screen: Screen,
     cols: usize,
     rows: usize,
+    inner: Rect,
+    selection: Option<((usize, usize), (usize, usize))>,
+    selecting: bool,
 }
 
 impl Terminal {
@@ -38,21 +44,74 @@ impl Terminal {
             .ok()?;
 
         let shell = std::env::var("SHELL").unwrap_or_else(|_| String::from("/bin/bash"));
+        let display = std::env::var("DISPLAY").unwrap_or_else(|_| String::from(":0"));
+        let bus = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+        let lang = std::env::var("LANG").unwrap_or_default();
+        let shell_quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
         // When the HUD runs as root for a logged-in account, start the shell
-        // through `su` so the interactive session belongs to that user.
-        let mut command = match crate::services::auth::child_identity() {
-            Some(_) => {
-                let user = crate::services::auth::session_user()
-                    .map(|user| user.name)
-                    .unwrap_or_else(|| String::from("root"));
+        // through `su` so the interactive session belongs to that user. `su -l`
+        // wipes XDG/DISPLAY, so `-l` is omitted and the session variables are
+        // exported explicitly before exec'ing the user's interactive shell.
+        let mut command = match crate::services::auth::session_user() {
+            Some(user) => {
+                let runtime = format!("/run/user/{}", user.uid);
+                let runtime = if std::path::Path::new(&runtime).is_dir() {
+                    runtime
+                } else {
+                    std::env::var("XDG_RUNTIME_DIR").unwrap_or_default()
+                };
+                let bus_export = bus
+                    .as_deref()
+                    .map(|address| {
+                        format!("export DBUS_SESSION_BUS_ADDRESS={}; ", shell_quote(address))
+                    })
+                    .unwrap_or_default();
+                let lang_export = if lang.is_empty() {
+                    String::new()
+                } else {
+                    format!("export LANG={}; ", shell_quote(&lang))
+                };
+                let script = format!(
+                    "export HOME={} USER={} LOGNAME={} SHELL={} TERM=xterm-256color COLORTERM=truecolor \
+                     XDG_RUNTIME_DIR={} XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=BLACKK \
+                     XDG_SESSION_DESKTOP=blackk DESKTOP_SESSION=blackk GDK_BACKEND=x11 \
+                     MOZ_ENABLE_WAYLAND=0 QT_QPA_PLATFORM=xcb DISPLAY={}; \
+                     {}{}unset WAYLAND_DISPLAY; exec {}",
+                    shell_quote(&user.home),
+                    shell_quote(&user.name),
+                    shell_quote(&user.name),
+                    shell_quote(&user.shell),
+                    shell_quote(&runtime),
+                    shell_quote(&display),
+                    lang_export,
+                    bus_export,
+                    shell_quote(&user.shell),
+                );
                 let mut command = CommandBuilder::new("/bin/su");
-                command.args(["-l", "-s", &shell, &user]);
+                command.args(["-s", &user.shell, &user.name, "-c", &script]);
                 command
             }
             None => CommandBuilder::new(shell),
         };
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        command.env("XDG_SESSION_TYPE", "x11");
+        command.env("XDG_CURRENT_DESKTOP", "BLACKK");
+        command.env("XDG_SESSION_DESKTOP", "blackk");
+        command.env("DESKTOP_SESSION", "blackk");
+        command.env("GDK_BACKEND", "x11");
+        command.env("MOZ_ENABLE_WAYLAND", "0");
+        command.env("QT_QPA_PLATFORM", "xcb");
+        command.env("DISPLAY", display);
+        if let Some(address) = bus {
+            command.env("DBUS_SESSION_BUS_ADDRESS", address);
+        }
+        if let Some((uid, _, _)) = crate::services::auth::child_identity() {
+            let runtime = format!("/run/user/{uid}");
+            if std::path::Path::new(&runtime).is_dir() {
+                command.env("XDG_RUNTIME_DIR", runtime);
+            }
+        }
         command.cwd(home_dir());
 
         let child = pair.slave.spawn_command(command).ok()?;
@@ -85,11 +144,17 @@ impl Terminal {
             screen: Screen::new(cols, rows),
             cols,
             rows,
+            inner: Rect::NOTHING,
+            selection: None,
+            selecting: false,
         })
     }
 
-    pub fn poll(&mut self) {
+    /// Drains PTY output; returns true when the terminal content changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(chunk) = self.rx.try_recv() {
+            changed = true;
             self.parser.advance(&mut self.screen, &chunk);
             // Answer pending DSR/DA queries so clients such as vim and htop
             // see the cursor position and the emulated terminal type.
@@ -98,6 +163,7 @@ impl Terminal {
                 self.write(&reply);
             }
         }
+        changed
     }
 
     pub fn write(&mut self, bytes: &[u8]) {
@@ -107,6 +173,80 @@ impl Terminal {
 
     pub fn scroll(&mut self, lines: i32) {
         self.screen.scroll_view(lines);
+    }
+
+    /// Grid cell under a logical screen position, using the last drawn bounds.
+    pub fn cell_at(&self, pos: Pos2) -> Option<(usize, usize)> {
+        if !self.inner.contains(pos) || self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        let col = ((pos.x - self.inner.min.x) / CELL_W).floor() as isize;
+        let row = ((pos.y - self.inner.min.y) / CELL_H).floor() as isize;
+        let col = col.clamp(0, self.cols as isize - 1) as usize;
+        let row = row.clamp(0, self.rows as isize - 1) as usize;
+        Some((row, col))
+    }
+
+    pub fn begin_selection(&mut self, pos: Pos2) -> bool {
+        let Some((row, col)) = self.cell_at(pos) else {
+            return false;
+        };
+        self.selection = Some(((row, col), (row, col)));
+        self.selecting = true;
+        true
+    }
+
+    pub fn update_selection(&mut self, pos: Pos2) {
+        if !self.selecting {
+            return;
+        }
+        if let Some((row, col)) = self.cell_at(pos)
+            && let Some(selection) = self.selection.as_mut()
+        {
+            selection.1 = (row, col);
+        }
+    }
+
+    pub fn end_selection(&mut self) {
+        self.selecting = false;
+        if let Some((start, end)) = self.selection
+            && start == end
+        {
+            self.selection = None;
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    pub fn selection_text(&self) -> Option<String> {
+        let (start, end) = self.selection?;
+        let mut a = start;
+        let mut b = end;
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let mut lines = Vec::new();
+        for row in a.0..=b.0 {
+            let first = if row == a.0 { a.1 } else { 0 };
+            let last = if row == b.0 {
+                b.1
+            } else {
+                self.cols.saturating_sub(1)
+            };
+            let mut line = String::new();
+            for col in first..=last.min(self.cols.saturating_sub(1)) {
+                line.push(self.screen.cell_view(row, col).ch);
+            }
+            while line.ends_with(' ') {
+                line.pop();
+            }
+            lines.push(line);
+        }
+        let text = lines.join("\n");
+        (!text.is_empty()).then_some(text)
     }
 
     fn resize(&mut self, cols: usize, rows: usize) {
@@ -132,14 +272,28 @@ impl Terminal {
         background: Color32,
         wallpaper: Option<egui::TextureId>,
     ) {
-        let inner = panel(painter, rect, "SHELL // bk-sh");
+        let inner = panel(
+            painter,
+            rect,
+            crate::app::i18n::tr("终端 // bk-sh", "SHELL // bk-sh"),
+        );
 
+        self.inner = inner;
         let font = FontId::monospace(11.0);
-        let cell_width = 6.6;
-        let cell_height = 15.0;
+        let cell_width = CELL_W;
+        let cell_height = CELL_H;
         let cols = ((inner.width() / cell_width).floor() as usize).clamp(1, 300);
         let rows = ((inner.height() / cell_height).floor() as usize).clamp(1, 120);
         self.resize(cols, rows);
+        let selection = self.selection.map(|(start, end)| {
+            if start <= end {
+                (start, end)
+            } else {
+                (end, start)
+            }
+        });
+        let [r, g, b, _] = THEME.accent.to_array();
+        let selection_bg = Color32::from_rgba_unmultiplied(r, g, b, 70);
 
         painter.text(
             pos2(rect.max.x - 14.0, rect.min.y + 17.0),
@@ -192,6 +346,20 @@ impl Terminal {
                         0.0,
                         bg,
                     );
+                }
+                if let Some((start_cell, end_cell)) = selection {
+                    for col_index in start..col {
+                        if (row, col_index) >= start_cell && (row, col_index) <= end_cell {
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    pos2(inner.min.x + col_index as f32 * cell_width, y),
+                                    vec2(cell_width, cell_height),
+                                ),
+                                0.0,
+                                selection_bg,
+                            );
+                        }
+                    }
                 }
                 if !text.trim().is_empty() {
                     painter.text(pos2(x, y), Align2::LEFT_TOP, &text, font.clone(), fg);

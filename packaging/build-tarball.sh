@@ -22,6 +22,7 @@ mkdir -p "$WORK" "$DIST"
 install -m755 "target/release/blackk-ui" "$WORK/blackk-ui"
 install -m755 packaging/install.sh "$WORK/install.sh"
 install -m755 packaging/uninstall.sh "$WORK/uninstall.sh"
+install -m755 packaging/install-online.sh "$WORK/install-online.sh"
 mkdir -p "$WORK/packaging"
 install -m644 packaging/blackk-ui.service "$WORK/packaging/blackk-ui.service"
 for doc in LICENSE README.md README.zh-CN.md README.ja.md README.ko.md README.es.md CHANGELOG.md CONTRIBUTING.md SECURITY.md; do
@@ -32,13 +33,9 @@ tar -C "$ROOT/target/package" -czf "$DIST/$NAME.tar.gz" "$NAME"
 echo "  -> dist/$NAME.tar.gz"
 
 SOURCE_NAME="blackk-ui-$VERSION"
-if command -v git >/dev/null 2>&1 && git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$ROOT" archive --prefix="$SOURCE_NAME/" -o "$DIST/$SOURCE_NAME-src.tar.gz" HEAD
-else
-    tar -czf "$DIST/$SOURCE_NAME-src.tar.gz" \
-        --exclude target --exclude .git --exclude dist \
-        --transform "s#^\.#$SOURCE_NAME#" -C "$ROOT" .
-fi
+tar -czf "$DIST/$SOURCE_NAME-src.tar.gz" \
+    --exclude target --exclude .git --exclude dist \
+    --transform "s#^\.#$SOURCE_NAME#" -C "$ROOT" .
 echo "  -> dist/$SOURCE_NAME-src.tar.gz"
 
 echo "done"

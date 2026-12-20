@@ -37,7 +37,7 @@ systemd ── blackk-ui (单进程)
 - **软件渲染器**（`src/ui/render/software.rs`）：
   - 接收 egui 的 `ClippedPrimitive`（三角形 + 纹理）；
   - 维护纹理图集，处理 `TexturesDelta`（字体图集、图标、壁纸）；
-  - 逐三角形做扫描线光栅化、裁剪、alpha 混合，输出 `Vec<u32>`。
+  - 逐三角形做扫描线光栅化、裁剪、alpha 混合，输出 `Vec<u32>`；采样按 GPU 约定使用半像素中心偏移（`u*width - 0.5`），1:1 渲染字体图集时落在字形 texel 中心，避免文字发虚。
 - **egui**：只作为布局与绘制指令层使用，不绑定 GL 后端。所有面板、文字、图表、光标都由 `Hud` 用 `Painter` 发出。
 - **GPU 渲染器**（`src/ui/render/gpu.rs` + `src/services/gl.rs`）：
   - 通过 `dlopen` 解析 `libEGL` / `libGLESv2` / `libgbm`，构建时不需要任何图形开发包；
@@ -70,11 +70,14 @@ disp.present_argb(frame);
 ```
 
 - 帧间隔由 `Hud::frame_budget()` 决定：
-  - **忙碌**（菜单/设置/托盘/拖动/有按键按下/存在应用窗口）→ `fps_cap`（30/45/60/120/144/240）；
-  - **空闲**（纯桌面）→ `idle_fps`（15/20/30）。
+  - **交互/活动**（最近 1.2 s 内有输入、拖动、按键、toast/OSD、或 Wayland 窗口/内建终端有新帧）→ `fps_cap`（30/45/60/120/144/240）；
+  - **短空闲**（停止输入 1.2–8 s）→ `min(idle_fps, 4)`；
+  - **长空闲**（>8 s）→ 1 FPS，只维持时钟与后台遥测；任意输入立即恢复交互帧率。
+  - 判断活动不再使用“存在应用窗口”这类静态条件，而是记录 `wl_frame_at` / `term_frame_at`，静态窗口不会把桌面永久钉在 60 FPS。
 - 提交失败（例如 VT 被切走导致 fd 被回收）时进入暂停状态，等待 logind 的 `ResumeDevice` 后重新 `set_crtc`。
 - 输入通过 `egui::RawInput { screen_rect, time, .. }` 注入，指针位置与按键状态由 HUD 自己维护。
-- **界面缩放**：布局统一使用逻辑点（logical points），`pixels_per_point` 由设置决定（自动 = `min(w/1280, h/800)`，可手动 100%–200%）。egui 输出的图元仍是逻辑坐标，软件渲染器在 `paint()` 中按 `pixels_per_point` 缩放顶点与裁剪矩形后再光栅化，因此高分屏上字体与面板一起变大而不会模糊。
+- **界面缩放**：布局统一使用逻辑点（logical points），`pixels_per_point` 由设置决定（自动 = `min(w/1280, h/800)` 再限制在 1.0–3.0，以 1280×800 为设计画布等比缩放，可手动 100%–200%）。因为逻辑画布在任意分辨率下都约等于 1280×800，外框面板与内部字体、卡片会同步放大，不会出现“外圈变大、内容没变”。egui 输出的图元仍是逻辑坐标，软件渲染器在 `paint()` 中按 `pixels_per_point` 缩放顶点与裁剪矩形后再光栅化，因此高分屏上字体与面板一起变大而不会模糊。
+- **运行时分辨率跟随**（`legacy.rs` 的 `KmsDisplay::poll_mode`）：主循环每 400 ms 对连接器做一次探测（写 `/sys/class/drm/<card>-<connector>/status = detect` 后 `GETCONNECTOR`）。QEMU 的 VNC 服务收到客户端 `SetDesktopSize` 后会通过 virtio-gpu 的 UI info 转发新的窗口尺寸，并把回复码 4 作为 “request forwarded”；探测到首选模式变化后，HUD 会新建 dumb buffer / framebuffer 并 `set_crtc` 切换模式，同时重建软件/GPU 渲染器帧缓冲、重启 Xvfb 镜像屏，输入与自动缩放随新尺寸自动生效，无需重启服务。显式 `--mode WxH` 时固定模式，不自动跟随。
 
 ## 5. HUD 与交互状态机（`src/app/mod.rs`）
 
@@ -166,15 +169,16 @@ X11 应用（Firefox 等）通过 `xdotool` 同步几何：
 | --- | --- |
 | `telemetry` | `sysinfo` 采集 CPU、内存、负载、运行时长、进程列表（`MetricsSnapshot` 由 `Arc` 共享） |
 | `netmon` | `/proc/net/dev` 计算收发速率；`/proc/net/tcp{,6}` 枚举 ESTABLISHED 对端，结合地理库生成连接点；`getifaddrs` 提供默认网卡与 IPv4 |
-| `audio` | `wpctl` / `pactl` / `amixer` 查询与设置音量/静音；命令以登录用户身份在 `/run/user/<uid>` 执行；单去抖工作线程避免拖滑块时进程风暴 |
+| `audio` | `wpctl` / `pactl` / `amixer` 查询与设置音量/静音，轮询输出设备列表并在托盘弹窗中循环切换默认输出（`wpctl set-default` / `pactl set-default-sink`）；命令以登录用户身份在 `/run/user/<uid>` 执行；单去抖工作线程避免拖滑块时进程风暴 |
 | `power` | sysfs 读取电池容量/状态/功耗估算与 AC 在线状态，读写 `/sys/class/backlight/*/brightness` |
 | `notify` | 会话总线上的 `org.freedesktop.Notifications`（zbus），把 `Notify` 事件经 channel 投递给 HUD；会话总线由 `ensure_session_bus` 用自定义配置创建，socket 允许不同 UID 连接 |
 | `location` | `BLACKK_LAT/LON` 环境变量 → `ip-api.com:80` HTTP 查询 → 系统时区估算；每 300 秒刷新，后台线程 |
 | `threats` | 每 20 秒 `curl` Radware 公开接口并浅解析 JSON；失败超过 150 秒则切回本地模拟攻击流（城市对 + 攻击类型 + LCG 随机） |
 | `sound` | 启动时合成 `tick/click/toggle` 三个 44.1kHz 16-bit WAV 到 `~/.cache/blackk-ui/sfx`；按 `pw-play → paplay → aplay → ffplay → mpv → play` 探测播放器，35ms 节流 |
-| `settings` | `key=value` 文本配置的读写与合法性校验，提供 `bar_edges()`、`pinned_names()`、`frame_budget()` 等 |
+| `settings` | `key=value` 文本配置的读写与合法性校验，提供 `bar_edges()`、`pinned_names()` 等 |
 | `wifi` | 后台线程执行 `nmcli` 扫描/连接/断开，`Arc<Mutex<WifiState>>` 回传网络列表、连接中 SSID 与结果消息 |
 | `apps` | 扫描 `.desktop`（按文件/浏览器/终端等角色去重）、解析图标主题并缓存、启动应用、必要时拉起 session bus |
+| `icons` | 组件图标槽位表（`SLOTS`，18 个槽位）与路径解析（`~`/`$HOME`/相对配置目录）；配合 `apps::load_component_icon` 解码 PNG/SVG/JPG/WEBP/BMP/GIF 自定义图标 |
 | `auth` | 运行时 `dlopen` 加载 `libpam`，在独立线程验证锁屏密码 |
 
 ## 10. 地球与威胁地图
@@ -203,24 +207,30 @@ X11 应用（Firefox 等）通过 `xdotool` 同步几何：
 ## 11. 设置与持久化
 
 - 路径：`~/.config/blackk-ui/settings.conf`，每次修改立即落盘；
-- 保存的键：`fps_cap`、`idle_fps`、`bars`、`pinned`、`dock`、`cursor_scale`、`cursor_style`、`lock_on_start`、`window`、`window_maximized`、`accent`、`wallpaper`、`keyboard`、`key_effect`、`sound`、`ui_scale`；
+- 保存的键：`fps_cap`、`idle_fps`、`bars`、`pinned`、`dock`、`cursor_scale`、`cursor_style`、`lock_on_start`、`window`、`window_maximized`、`accent`、`wallpaper`、`keyboard`、`key_effect`、`sound`、`sound_pack`、`ui_scale`、`terminal_external`、`terminal_bg`、`terminal_alpha`、`window_effects`、`cursor_animation`、`auto_lock`、`dnd`、`workspace`、`pointer_speed`、`touchpad_scroll`、`touchpad_natural`、`touchpad_tap` 以及 `icon.<槽位>`；
+- 输入设置通过 `Arc<Mutex<InputConfig>>` 热更新到 evdev 线程（触控板滚动/自然滚动/轻点），指针速度在 HUD 光标累加时乘算；
+- 组件图标：`Settings.icons`（`BTreeMap<槽位, 路径>`）在每帧开始时与 `custom_icon_source` 比较，变化时重新解码为 `custom_icons: HashMap<槽位, TextureHandle>`；每约 1 秒检查 `settings.conf` 的 mtime，外部 CLI/编辑修改图标项会自动载入并通知；各 `draw_*_glyph`/状态栏函数接收 `&CustomIcons`，命中槽位时按原比例绘制纹理，否则回退到内置矢量图形；
 - 主题通过 `static THEME: ThemeHandle`（`UnsafeCell<Theme>` + `Deref`）全局可读，强调色由设置热切换。
 
 ## 12. 构建与打包
 
-- 依赖：`egui`（布局+绘制）、`drm`（KMS ioctl）、`wayland-server` / `wayland-protocols`（合成器）、`portable-pty` + `vte`（终端）、`sysinfo`（指标）、`zbus`（logind）、`png`（图标/壁纸解码）、`signal-hook`。
+- 依赖：`egui`（布局+绘制）、`drm`（KMS ioctl）、`wayland-server` / `wayland-protocols`（合成器）、`portable-pty` + `vte`（终端）、`sysinfo`（指标）、`zbus`（logind、通知、第三方托盘）、`x11rb`（OBS 镜像）、`serde`、`png`（图标/壁纸解码）、`signal-hook`。
+- 新增服务：`tray`（`org.kde.StatusNotifierWatcher` + DBusMenu 轮询与菜单）、`mirror`（Xvfb + MIT-SHM 帧镜像供 OBS XSHM 采集）、`clipboard`（`xclip`/`xsel` 桥接）、`icons`（组件图标槽位与路径解析）；输入线程支持 CapsLock、触控板基础手势与热插拔；`auth` 通过 `loginctl enable-linger` 保持用户管理器/PipeWire 存活。
 - 服务单元 `packaging/blackk-ui.service`：
-  - `User=kali`，补充组 `video input tty`；
+  - `User=root`（PAM 登录、启动用户应用并丢弃权限），补充组 `video input tty`；
   - `PAMName=login` 让进程拥有真实 logind 会话，从而 `TakeControl` 并接收设备暂停/恢复事件；
   - `TTYPath=/dev/tty1`、`Restart=always`。
 
 ## 13. 性能与已知限制
 
-- **软件渲染**：没有 GPU 加速，帧率与分辨率强相关；通过动态帧率、壁纸降采样、不透明图元快速路径、纹理增量上传、XRGB 掩码拷贝控制 CPU 占用。
-- **单显示器 / 单 card**：仅驱动一个 DRM connector。
-- **X11 依赖外部工具**：窗口移动/缩放依赖 `xdotool`；图形应用依赖 Xwayland + openbox + xcompmgr。
+- **软件渲染**：没有 GPU 加速，帧率与分辨率强相关；通过自适应空闲降频、**水平条带多核并行光栅化**（按 `available_parallelism × 2` 把帧缓冲切成水平带，各线程按原始图元顺序渲染自己负责的条带，混合结果与单线程完全一致）、扫描线跨度光栅化（边方程逐行步进，无逐像素重心测试/逐行除法）、纯色/渐变/纹理分支、整帧字节拷贝与 `dirty_framebuffer`（不再每帧 `set_crtc`）、持久映射 dumb buffer、精简地球/虚拟键盘折线网格等控制 CPU 占用并把负载分摊到多个核心。
+- **单显示器 / 单 card**：仅驱动一个 DRM connector；默认自动探测连接了显示器的 `/dev/dri/cardN`（`--card` 可覆盖）。
+- **X11 依赖外部工具**：窗口移动/缩放依赖 `xdotool`；图形应用依赖 Xwayland + openbox + xcompmgr；登录时缺失会在通知中心提示。
 - **威胁源**：公开接口不稳定或无网络时展示模拟数据，UI 中会明确标注。
 - **音效**：无音频设备时静默，不影响其他功能。
-- **WiFi**：依赖 NetworkManager/`nmcli` 与可用的无线设备；没有硬件时面板显示 `未发现无线网络`，不影响其他功能。
-- **系统托盘**：没有实现 XEmbed/StatusNotifier 协议，托盘区图标来自正在运行的 HUD 应用窗口映射，而不是第三方 `*.desktop` 常驻程序的托盘图标。
+- **WiFi**：依赖 NetworkManager/`nmcli` 与可用的无线设备；没有硬件时面板显示 `未发现无线网络`，不影响其他功能；`nm-applet`/`blueman-applet` 可通过 XDG 自启动出现在第三方托盘中。
+- **第三方托盘**：已实现 StatusNotifierItem/AppIndicator 与 DBusMenu（无 XEmbed）；第三个协议细节（如滚轮事件、OverlayIcon、Attention 动画）仅做基础支持。
 - **锁屏**：依赖 PAM 配置与当前用户密码；`libpam` 缺失时无法解锁验证。
+- **Wayland 原生与 portal**：Xwayland 为唯一图形协议；`xdg-desktop-portal` 在私有会话总线上被屏蔽，ScreenCast/文件选择等 portal 功能不可用；OBS 通过 Xvfb 镜像 + X11 XSHM 采集。
+- **输入**：固定 US 键位；触控板为基础移动/双指滚动/轻点，可在设置中调整指针速度、自然滚动与触控板开关；未接入 libinput 三指/四指手势与加速度曲线。
+- **会话**：单活跃用户；切换用户或注销会终止上一个用户的进程。
