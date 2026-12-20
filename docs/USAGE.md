@@ -31,7 +31,17 @@ wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/downlo
 wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash
 ```
 
-`install.sh` 默认会一次性完成全部步骤：检测并用 apt/dnf/pacman 自动安装缺失依赖（Xwayland、openbox、xcompmgr、xdotool、xvfb、xclip、ffmpeg、NetworkManager、PipeWire、CJK 字体、curl、libpam 等）、停止并禁用原有 lightdm/gdm/sddm 并移除 `display-manager.service`、设置 `graphical.target` 为默认启动目标、安装并启用 `blackk-ui.service`，重启后直接从引导进入 BLACK//K 用户登录界面。`--replace-dm` / `--install-deps` 仍可显式传入（现已默认开启），用 `--keep-dm` / `--skip-deps` 可关闭对应步骤；`--card` 省略时自动选择 `/sys/class/drm` 中有连接显示器的 `/dev/dri/cardN`（双显卡笔记本很有用）。安装后的 `sudo /usr/local/bin/blackk-ui-uninstall` 会恢复原显示管理器与原默认启动目标。
+`install.sh` 默认会一次性完成全部步骤：检测并用 apt/dnf/pacman 自动安装缺失依赖（Xwayland、openbox、xcompmgr、xdotool、xvfb、xclip、ffmpeg、NetworkManager、PipeWire、CJK 字体、curl、libpam 等）、停止并禁用原有 lightdm/gdm/sddm 并移除 `display-manager.service`、设置 `graphical.target` 为默认启动目标、安装并启用 `blackk-ui.service`，重启后直接从引导进入 BLACK//K 用户登录界面。`--replace-dm` / `--install-deps` 仍可显式传入（现已默认开启），用 `--keep-dm` / `--skip-deps` 可关闭对应步骤；`--card` 省略时自动选择 `/sys/class/drm` 中有连接显示器的 `/dev/dri/cardN`（双显卡笔记本很有用）。
+
+### 一键退回安装前的系统状态
+
+卸载服务与二进制、恢复被替换的原显示管理器和默认启动目标，并重启：
+
+```bash
+sudo /usr/local/bin/blackk-ui-uninstall && sudo reboot
+```
+
+卸载会保留 `~/.config/blackk-ui` 里的个人设置；需要彻底清理时再执行 `rm -rf ~/.config/blackk-ui`。若脚本不在 PATH 中，可在解压目录执行 `sudo ./uninstall.sh`。
 
 部署前可先体检（不改动系统）：
 
@@ -192,6 +202,7 @@ sudo ./target/release/blackk-ui --vt /dev/tty1
 ### 界面
 - **状态栏**：选择显示在 上 / 下 / 左 / 右（可多选，至少保留一条）。
 - **光标大小**：小 / 中 / 大。
+- **地球仪位置**：显示 / 隐藏。隐藏后地球仪上不再绘制本机位置标记、从本机发出的连线与流星，底部坐标/城市标签也会替换为“位置已隐藏”；对端节点标记仍保留。对应设置项 `globe_location=true|false`，也可用 `blackk-ui --set globe_location=false` 修改。
 - **固定应用**：三列可滚动网格，点击应用即可固定到状态栏；右上角显示滚动页码。
 
 ### 会话
@@ -231,12 +242,15 @@ sudo ./target/release/blackk-ui --vt /dev/tty1
 
 ## 8. 地球仪与威胁地图
 
-- 地球仪位置来自大致 IP 定位（`ip-api.com`），经纬度只显示整数；定位失败时回退到按系统时区估算。
+- 本机大致位置按以下顺序确定（后台线程每 300 秒刷新一次，不涉及 GPS/Wi-Fi 定位）：
+  1. 环境变量 `BLACKK_LAT` / `BLACKK_LON` 优先；
+  2. 否则通过公网 IP 请求明文 HTTP 的 `ip-api.com`（`fields=status,lat,lon,city,country`，连接超时 2 秒、读取超时 3 秒），返回城市/国家级别的大致坐标；
+  3. 上述都失败时按系统时区 UTC 偏移估算经度（`经度 = 偏移小时 × 15°`）、纬度固定为 0，标签取 `/etc/timezone` 或 `TZ`。
   也可以用环境变量强制指定：
   ```bash
   BLACKK_LAT=39.9 BLACKK_LON=116.4 blackk-ui ...
   ```
-- 地球上的黄色 `YOU` 标记为本机位置，连接对端以流星形式飞向本地。
+- 地球上会绘制本机位置标记与到连接对端的流星连线；不希望显示时可在 `设置 → 界面 → 地球仪位置` 选择 **隐藏**（`globe_location=false`），此时只保留对端节点标记，不显示本机位置、连线与坐标/城市标签。
 - **点击地球**打开威胁地图：Robinson 投影（圆弧外轮廓、南北极压平）世界地图，包含：
   - 15° 经纬网、Natural Earth 50m 海岸线；
   - DDoS 攻击流星（拖尾 + 目标冲击环）、`YOU` 标记；

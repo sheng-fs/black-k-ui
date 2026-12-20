@@ -20,12 +20,14 @@ pub(crate) const TILT: f32 = 0.408;
 /// Maximum number of animated meteors drawn at once.
 const MAX_METEORS: usize = 7;
 
+#[allow(clippy::too_many_arguments)]
 pub fn draw_globe(
     painter: &Painter,
     rect: Rect,
     time: f32,
     fix: Option<&Fix>,
     peers: &[Peer],
+    show_location: bool,
     cursor: Option<Pos2>,
 ) {
     let inner = panel(
@@ -51,28 +53,40 @@ pub fn draw_globe(
     draw_land(painter, cx, cy, r, spin);
     draw_orbits(painter, cx, cy, r, time);
 
-    if let Some(fix) = fix {
-        draw_links(painter, cx, cy, r, spin, time, fix, peers);
+    if !show_location {
+        // Keep peer markers visible, but never draw routes, meteors or the
+        // local marker while the location display is disabled.
+        draw_links(painter, cx, cy, r, spin, time, None, peers);
+    } else if let Some(fix) = fix {
+        draw_links(painter, cx, cy, r, spin, time, Some(fix), peers);
         draw_marker(painter, cx, cy, r, spin, time, fix);
     }
 
-    let (coords, tag, color) = match fix {
-        Some(fix) => (
-            format!(
-                "{:.0}°{}  {:.0}°{}",
-                fix.lat.abs(),
-                if fix.lat >= 0.0 { "N" } else { "S" },
-                fix.lon.abs(),
-                if fix.lon >= 0.0 { "E" } else { "W" },
-            ),
-            format!("{} {}", fix.source, clamp_text(&fix.label, 14)),
-            THEME.accent,
-        ),
-        None => (
-            crate::app::i18n::tr("定位中…", "LOCATING…").to_string(),
-            crate::app::i18n::tr("等待", "WAIT").to_string(),
+    let (coords, tag, color) = if !show_location {
+        (
+            crate::app::i18n::tr("位置已隐藏", "LOCATION HIDDEN").to_string(),
+            crate::app::i18n::tr("隐藏", "HIDDEN").to_string(),
             THEME.muted,
-        ),
+        )
+    } else {
+        match fix {
+            Some(fix) => (
+                format!(
+                    "{:.0}°{}  {:.0}°{}",
+                    fix.lat.abs(),
+                    if fix.lat >= 0.0 { "N" } else { "S" },
+                    fix.lon.abs(),
+                    if fix.lon >= 0.0 { "E" } else { "W" },
+                ),
+                format!("{} {}", fix.source, clamp_text(&fix.label, 14)),
+                THEME.accent,
+            ),
+            None => (
+                crate::app::i18n::tr("定位中…", "LOCATING…").to_string(),
+                crate::app::i18n::tr("等待", "WAIT").to_string(),
+                THEME.muted,
+            ),
+        }
     };
     painter.text(
         pos2(inner.min.x, inner.max.y - 1.0),
@@ -370,7 +384,7 @@ fn draw_marker(painter: &Painter, cx: f32, cy: f32, r: f32, spin: f32, time: f32
 }
 
 /// Draws faint route arcs plus animated meteors from the local position to
-/// every geolocated peer.
+/// every geolocated peer. With `fix = None` only the peer markers are drawn.
 #[allow(clippy::too_many_arguments)]
 fn draw_links(
     painter: &Painter,
@@ -379,10 +393,10 @@ fn draw_links(
     r: f32,
     spin: f32,
     time: f32,
-    fix: &Fix,
+    fix: Option<&Fix>,
     peers: &[Peer],
 ) {
-    let start = unit(fix.lat as f32, fix.lon as f32);
+    let start = fix.map(|fix| unit(fix.lat as f32, fix.lon as f32));
     let mut points = Vec::with_capacity(26);
     let mut head_points = Vec::with_capacity(26);
 
@@ -393,62 +407,62 @@ fn draw_links(
         .enumerate()
     {
         let end = unit(peer.lat, peer.lon);
-        let omega = dot(start, end).clamp(-1.0, 1.0).acos();
-        if omega < 0.02 {
-            continue;
-        }
-
-        // Static route, very dim.
-        points.clear();
-        for step in 0..=24 {
-            let t = step as f32 / 24.0;
-            let raised = slerp(
-                start,
-                end,
-                omega,
-                t,
-                1.10 + 0.22 * (t * std::f32::consts::PI).sin(),
-            );
-            points.push(project_vec(raised, spin));
-        }
-        draw_curve_colored(painter, &points, cx, cy, r, THEME.accent, (26.0, 7.0));
-
-        // Meteor: travel for 90% of the cycle, then pause briefly.
-        let cycle = (time * 0.32 + index as f32 * 0.31) % 1.0;
-        let t = (cycle / 0.9).min(1.0);
-        let fade = (t * 14.0).min(1.0) * ((1.0 - t) * 10.0).min(1.0);
-        if cycle <= 0.9 {
-            head_points.clear();
-            for step in 0..8 {
-                let tail_t = (t - step as f32 * 0.022).clamp(0.0, 1.0);
-                let raised = slerp(
-                    start,
-                    end,
-                    omega,
-                    tail_t,
-                    1.10 + 0.22 * (tail_t * std::f32::consts::PI).sin(),
-                );
-                head_points.push(project_vec(raised, spin));
-            }
-            for (step, &(x, y, z)) in head_points.iter().enumerate() {
-                if step > 0 {
-                    let previous = head_points[step - 1];
-                    let front = if z > -0.2 { 1.0 } else { 0.35 };
-                    let alpha = (fade * (1.0 - step as f32 / 8.0) * 245.0 * front).max(0.0);
-                    painter.line_segment(
-                        [
-                            pos2(cx + r * previous.0, cy - r * previous.1),
-                            pos2(cx + r * x, cy - r * y),
-                        ],
-                        Stroke::new(2.0, with_alpha(THEME.accent, alpha)),
+        if let Some(start) = start {
+            let omega = dot(start, end).clamp(-1.0, 1.0).acos();
+            if omega >= 0.02 {
+                // Static route, very dim.
+                points.clear();
+                for step in 0..=24 {
+                    let t = step as f32 / 24.0;
+                    let raised = slerp(
+                        start,
+                        end,
+                        omega,
+                        t,
+                        1.10 + 0.22 * (t * std::f32::consts::PI).sin(),
                     );
+                    points.push(project_vec(raised, spin));
                 }
-            }
-            if let Some(&(x, y, z)) = head_points.first() {
-                let alpha = (fade * 255.0).max(0.0) * if z > 0.0 { 1.0 } else { 0.45 };
-                let point = pos2(cx + r * x, cy - r * y);
-                painter.circle_filled(point, 5.0, with_alpha(THEME.accent, alpha * 0.18));
-                painter.circle_filled(point, 2.2, with_alpha(THEME.accent, alpha));
+                draw_curve_colored(painter, &points, cx, cy, r, THEME.accent, (26.0, 7.0));
+
+                // Meteor: travel for 90% of the cycle, then pause briefly.
+                let cycle = (time * 0.32 + index as f32 * 0.31) % 1.0;
+                let t = (cycle / 0.9).min(1.0);
+                let fade = (t * 14.0).min(1.0) * ((1.0 - t) * 10.0).min(1.0);
+                if cycle <= 0.9 {
+                    head_points.clear();
+                    for step in 0..8 {
+                        let tail_t = (t - step as f32 * 0.022).clamp(0.0, 1.0);
+                        let raised = slerp(
+                            start,
+                            end,
+                            omega,
+                            tail_t,
+                            1.10 + 0.22 * (tail_t * std::f32::consts::PI).sin(),
+                        );
+                        head_points.push(project_vec(raised, spin));
+                    }
+                    for (step, &(x, y, z)) in head_points.iter().enumerate() {
+                        if step > 0 {
+                            let previous = head_points[step - 1];
+                            let front = if z > -0.2 { 1.0 } else { 0.35 };
+                            let alpha = (fade * (1.0 - step as f32 / 8.0) * 245.0 * front).max(0.0);
+                            painter.line_segment(
+                                [
+                                    pos2(cx + r * previous.0, cy - r * previous.1),
+                                    pos2(cx + r * x, cy - r * y),
+                                ],
+                                Stroke::new(2.0, with_alpha(THEME.accent, alpha)),
+                            );
+                        }
+                    }
+                    if let Some(&(x, y, z)) = head_points.first() {
+                        let alpha = (fade * 255.0).max(0.0) * if z > 0.0 { 1.0 } else { 0.45 };
+                        let point = pos2(cx + r * x, cy - r * y);
+                        painter.circle_filled(point, 5.0, with_alpha(THEME.accent, alpha * 0.18));
+                        painter.circle_filled(point, 2.2, with_alpha(THEME.accent, alpha));
+                    }
+                }
             }
         }
 

@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **Hide local position on the globe**: new `设置 → 界面 → 地球仪位置` toggle
+  (`globe_location=true|false`, also settable via `blackk-ui --set`). Hiding
+  removes the local marker, route arcs/meteors and coordinate/location footer
+  while keeping peer markers visible.
+- Documented a one-command rollback to the pre-install system state:
+  `sudo /usr/local/bin/blackk-ui-uninstall && sudo reboot`.
+
 ## [0.5.0] - 2026-12-20
 
 ### Added

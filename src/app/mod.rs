@@ -118,6 +118,8 @@ enum SettingAction {
     WindowEffects(bool),
     /// Animate the bitmap cursor frames.
     CursorAnimation(bool),
+    /// Show the approximate local position on the globe widget.
+    GlobeLocation(bool),
     /// Auto-lock timeout preset index (0 off, 1..=5 minutes).
     AutoLock(u8),
     /// Pointer speed preset index (0.5x .. 2.0x).
@@ -2346,6 +2348,7 @@ impl Hud {
             time,
             self.location.latest().as_ref(),
             &net.peers,
+            self.settings.globe_location,
             self.cursor,
         );
         self.globe_rect = globe_rect;
@@ -4982,10 +4985,28 @@ impl Hud {
                         ),
                     ],
                 );
+                self.setting_row(
+                    painter,
+                    content,
+                    2,
+                    tr("地球仪位置", "GLOBE LOCATION"),
+                    &[
+                        (
+                            tr("显示", "SHOW"),
+                            self.settings.globe_location,
+                            SettingAction::GlobeLocation(true),
+                        ),
+                        (
+                            tr("隐藏", "HIDE"),
+                            !self.settings.globe_location,
+                            SettingAction::GlobeLocation(false),
+                        ),
+                    ],
+                );
                 let grid = Rect::from_min_max(
                     pos2(
                         content.min.x,
-                        content.min.y + 2.0 * SETTING_ROW_STRIDE + 4.0,
+                        content.min.y + 3.0 * SETTING_ROW_STRIDE + 4.0,
                     ),
                     content.max,
                 );
@@ -10050,6 +10071,7 @@ impl Hud {
             }
             SettingAction::WindowEffects(on) => self.settings.window_effects = on,
             SettingAction::CursorAnimation(on) => self.settings.cursor_animation = on,
+            SettingAction::GlobeLocation(on) => self.settings.globe_location = on,
             SettingAction::AutoLock(index) => self.settings.set_auto_lock_index(index),
             SettingAction::PointerSpeed(index) => self.settings.set_pointer_speed_index(index),
             SettingAction::TouchpadScroll(on) => self.settings.touchpad_scroll = on,
@@ -12256,8 +12278,8 @@ fn settings_tab_desc(tab: usize) -> &'static str {
             "Rendering, frame rate and window effects",
         ),
         1 => tr(
-            "状态栏布局、光标与固定应用",
-            "Status bar layout, cursor and pinned apps",
+            "状态栏布局、光标、地球仪与固定应用",
+            "Status bar layout, cursor, globe and pinned apps",
         ),
         2 => tr(
             "锁屏、终端、音效与系统控制",
@@ -12412,6 +12434,10 @@ fn setting_hint(label: &str) -> &'static str {
         "光标大小" | "CURSOR SIZE" => {
             tr("鼠标指针的缩放尺寸", "Scaling size of the mouse pointer")
         }
+        "地球仪位置" | "GLOBE LOCATION" => tr(
+            "在地球仪上显示或隐藏本地大致位置标记与连线",
+            "Show or hide the approximate local position marker and links on the globe",
+        ),
         "启动时锁定" | "LOCK ON STARTUP" => tr(
             "进入桌面时先显示锁屏界面",
             "Show the lock screen when the session starts",

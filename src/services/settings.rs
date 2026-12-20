@@ -100,6 +100,8 @@ pub struct Settings {
     pub window_effects: bool,
     /// Do-not-disturb: record messages silently without unread badges or toasts.
     pub dnd: bool,
+    /// Show the approximate local position on the globe widget.
+    pub globe_location: bool,
     /// Lock the session after this many idle minutes (0 disables auto-lock).
     pub auto_lock: u32,
     /// Active virtual desktop, persisted between sessions.
@@ -148,6 +150,7 @@ impl Default for Settings {
             terminal_alpha: 40,
             window_effects: true,
             dnd: false,
+            globe_location: true,
             auto_lock: 0,
             workspace: 0,
             pointer_speed: 1.0,
@@ -287,6 +290,9 @@ impl Settings {
                 "window_effects" => {
                     settings.window_effects = value == "true" || value == "1";
                 }
+                "globe_location" => {
+                    settings.globe_location = value == "true" || value == "1";
+                }
                 "cursor_animation" => {
                     settings.cursor_animation = value == "true" || value == "1";
                 }
@@ -381,6 +387,7 @@ impl Settings {
         text.push_str(&format!("terminal_alpha={}\n", self.terminal_alpha));
         text.push_str(&format!("cursor_animation={}\n", self.cursor_animation));
         text.push_str(&format!("window_effects={}\n", self.window_effects));
+        text.push_str(&format!("globe_location={}\n", self.globe_location));
         text.push_str(&format!("dnd={}\n", self.dnd));
         text.push_str(&format!("auto_lock={}\n", self.auto_lock));
         text.push_str(&format!("workspace={}\n", self.workspace));
@@ -454,6 +461,7 @@ impl Settings {
             }
             "cursor_animation" => self.cursor_animation = flag,
             "window_effects" => self.window_effects = flag,
+            "globe_location" => self.globe_location = flag,
             "dnd" => self.dnd = flag,
             "auto_lock" => {
                 let Ok(v) = value.parse::<u32>() else {

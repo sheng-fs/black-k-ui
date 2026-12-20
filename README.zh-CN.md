@@ -74,7 +74,7 @@
 | X11 应用  | 内置合成器 + Xwayland + openbox；拖动、边缘缩放、最小化 / 最大化 / 关闭；圆角、投影与开启动画                                                                |
 | 抓屏与录制   | `PrintScreen` 全屏截图、`Shift+PrintScreen` 拖动选区截图、`Super+R` 调 ffmpeg 录屏（顶栏 REC 指示），也支持命令行 `--screenshot` / `--record`；额外启动 Xvfb 镜像屏供 OBS「屏幕采集 (XSHM)」录制完整桌面与 PulseAudio 声音 |
 | 登录与会话 | PAM 登录/解锁/切换用户；`Super+L` 锁屏；注销会终止该用户全部进程、清理窗口/终端/壁纸并回到干净登录界面；登录时启用 systemd 用户管理器与 linger、继承 locale/`/etc/environment`、运行 `xdg-user-dirs-update` 与自启动 |
-| 设置      | 类桌面设置应用界面：侧栏图标分类（性能 / 界面 / 会话 / 输入 / 外观 / 图标）、圆角卡片与说明、开关/分段控件、大号清晰字体（修复字体采样模糊）；最高 240 FPS、窗口特效、光标动态、状态栏布局、锁屏、自动锁屏、终端背景与外部终端、指针速度、触控板滚动/自然滚动/轻点、强调色、壁纸（可添加，支持 PNG/JPG/WEBP/BMP/GIF）、位图光标（三种配色/尺寸）、按键动效、音效、界面缩放；**组件图标自定义**（18 个槽位，支持 PNG/SVG/JPG/WEBP/BMP/GIF，设置面板选图或 `blackk-ui --set icon.<槽位>=<路径>`，外部修改自动重载）；底部显示分辨率/版本与一键恢复默认（二次确认）    |
+| 设置      | 类桌面设置应用界面：侧栏图标分类（性能 / 界面 / 会话 / 输入 / 外观 / 图标）、圆角卡片与说明、开关/分段控件、大号清晰字体（修复字体采样模糊）；最高 240 FPS、窗口特效、光标动态、状态栏布局、地球仪位置显示/隐藏、锁屏、自动锁屏、终端背景与外部终端、指针速度、触控板滚动/自然滚动/轻点、强调色、壁纸（可添加，支持 PNG/JPG/WEBP/BMP/GIF）、位图光标（三种配色/尺寸）、按键动效、音效、界面缩放；**组件图标自定义**（18 个槽位，支持 PNG/SVG/JPG/WEBP/BMP/GIF，设置面板选图或 `blackk-ui --set icon.<槽位>=<路径>`，外部修改自动重载）；底部显示分辨率/版本与一键恢复默认（二次确认）    |
 | 登录界面    | PAM 认证任意系统账号（root 或普通用户），可编辑用户名与密码并提供用户快捷切换，`Super+L` / `Super+A` 锁定；登录后终端、应用与文件浏览器都以该用户身份运行                                |
 | 国际化     | 界面跟随系统 locale（`zh*` → 中文，其余英文）                                                                                              |
 
@@ -120,6 +120,16 @@ wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/downlo
 ```bash
 wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash
 ```
+
+### 一键退回安装前的系统
+
+卸载 BLACK//K、恢复被替换的原显示管理器和默认启动目标，并重启：
+
+```bash
+sudo /usr/local/bin/blackk-ui-uninstall && sudo reboot
+```
+
+个人设置保存在 `~/.config/blackk-ui` 不会被删除；如需连同设置一起清理，可在卸载后执行 `rm -rf ~/.config/blackk-ui`。若卸载脚本不在 PATH 中，可在解压目录执行 `sudo ./uninstall.sh`。
 
 `install.sh` 默认即为完整一键部署：自动通过 apt/dnf/pacman 安装缺失依赖（Xwayland、openbox、xcompmgr、xdotool、Xvfb、xclip、ffmpeg、NetworkManager、PipeWire、CJK 字体、curl、libpam、EGL/GLES 等）；停止并禁用原有的 lightdm/gdm/sddm、移除 `display-manager.service`；将 `graphical.target` 设为默认启动目标，把 BLACK//K 设为默认桌面环境并启用 `blackk-ui.service`，重启后直接从引导进入 BLACK//K 用户登录界面。`--install-deps` / `--replace-dm` 仍可显式传入（现已默认开启），需要保留原显示管理器或跳过依赖时使用 `--keep-dm` / `--skip-deps`。其他选项：`--prefix DIR`、`--user NAME`、`--vt /dev/ttyN`、`--card /dev/dri/cardN`、`--mode WxH`、`--check`、`--no-service`。`sudo /usr/local/bin/blackk-ui-uninstall`（或包内 `sudo ./uninstall.sh`）会移除服务与二进制、恢复被替换的显示管理器和原启动目标，并保留 `~/.config/blackk-ui` 里的个人设置。
 

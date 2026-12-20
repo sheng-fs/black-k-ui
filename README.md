@@ -123,6 +123,16 @@ and runs the same installer:
 wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash
 ```
 
+### One-command rollback
+
+Remove BLACK//K, restore the replaced display manager and default boot target, then reboot:
+
+```bash
+sudo /usr/local/bin/blackk-ui-uninstall && sudo reboot
+```
+
+Settings in `~/.config/blackk-ui` are kept; remove them with `rm -rf ~/.config/blackk-ui` if you want a clean system. If the uninstaller is not in PATH, run `sudo ./uninstall.sh` from the extracted package.
+
 By default `install.sh` does everything in one shot: it installs missing
 runtime dependencies with apt/dnf/pacman (Xwayland, openbox, xcompmgr, xdotool,
 Xvfb, xclip, ffmpeg, NetworkManager, PipeWire, CJK fonts, curl, libpam,
