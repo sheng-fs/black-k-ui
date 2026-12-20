@@ -17,9 +17,9 @@ journalctl -u blackk-ui -f         # 查看日志
 一条命令从发布包自动下载、安装依赖并部署为默认桌面：
 
 ```bash
-wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.4.0/blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz \
+wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.0/blackk-ui-0.5.0-x86_64-unknown-linux-gnu.tar.gz \
   && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.4.0-x86_64-unknown-linux-gnu/install.sh
+  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh
 ```
 
 也可以使用在线安装脚本（同样只需一条命令，脚本会用 `wget` 下载 tar.gz 并执行安装）：

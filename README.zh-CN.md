@@ -15,7 +15,7 @@
 [![systemd](https://img.shields.io/badge/Service-systemd-111111?logo=systemd\&logoColor=white)](#技术栈)
 [![Platform](https://img.shields.io/badge/Platform-Linux-informational?logo=linux\&logoColor=white)](#)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-0.5.0-blue)](#)
 [![Status](https://img.shields.io/badge/Status-active-success)](#)
 
 </div>
@@ -109,9 +109,9 @@ cargo build --release
 ### 从发布包一条命令安装（wget + tar + 自动安装依赖）
 
 ```bash
-wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.4.0/blackk-ui-0.4.0-x86_64-unknown-linux-gnu.tar.gz \
+wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.0/blackk-ui-0.5.0-x86_64-unknown-linux-gnu.tar.gz \
   && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.4.0-x86_64-unknown-linux-gnu/install.sh
+  && sudo ./blackk-ui-0.5.0-x86_64-unknown-linux-gnu/install.sh
 ```
 
 也可以使用在线安装脚本（同样一条命令，脚本用 `wget` 下载 tar.gz 后自动执行安装）：
@@ -226,7 +226,7 @@ cargo build --release
 | [贡献指南](CONTRIBUTING.md)      | 开发环境、代码规范、提交信息、翻译流程、PR 流程             |
 | [行为准则](CODE_OF_CONDUCT.md)   | 社区行为规范与处理方式                           |
 | [安全策略](SECURITY.md)          | 支持版本与漏洞私密上报                           |
-| [更新日志](CHANGELOG.md)         | 版本历史（当前 **v0.4.0**）                   |
+| [更新日志](CHANGELOG.md)         | 版本历史（当前 **v0.5.0**）                   |
 
 ***
 

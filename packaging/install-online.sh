@@ -11,7 +11,7 @@
 #   wget -qO- <script URL> | sudo bash -s -- [TARBALL_URL]
 set -eu
 
-VERSION="${VERSION:-0.4.0}"
+VERSION="${VERSION:-0.5.0}"
 TARGET="${TARGET:-x86_64-unknown-linux-gnu}"
 URL="${1:-${BLACKK_TARBALL_URL:-https://github.com/sheng-fs/black-k-ui/releases/download/v${VERSION}/blackk-ui-${VERSION}-${TARGET}.tar.gz}}"
 
