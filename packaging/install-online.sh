@@ -25,20 +25,30 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# sudo may run the script inside its own pty (Defaults use_pty), so check the
+# whole parent chain to recognize a real text console (tty2, etc.).
+on_console_tty() {
+    pid=$$
+    i=0
+    while [ "$i" -lt 8 ] && [ -n "$pid" ]; do
+        [ "$pid" -gt 1 ] 2>/dev/null || break
+        t="$(ps -o tty= -p "$pid" 2>/dev/null | tr -d ' ')"
+        case "$t" in
+            tty[0-9]*) return 0 ;;
+        esac
+        pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
+        i=$((i + 1))
+    done
+    return 1
+}
+
 if [ "${BLACKK_ALLOW_NON_TTY:-0}" != "1" ]; then
-    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-        echo "请勿在图形桌面终端里运行本脚本：安装过程会停止 LightDM/GDM/SDDM，从而关闭当前图形会话。" >&2
-        echo "请按 Ctrl+Alt+F2 切到纯文本终端登录后再执行；如确需继续，请设置 BLACKK_ALLOW_NON_TTY=1。" >&2
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || ! on_console_tty; then
+        echo "Refusing to run: this installer stops LightDM/GDM/SDDM, which would close the current graphical session." >&2
+        echo "Switch to a text console (Ctrl+Alt+F2), log in there, and run: sudo bash ~/blackk-ui-install.sh" >&2
+        echo "To override anyway (not recommended), set BLACKK_ALLOW_NON_TTY=1." >&2
         exit 1
     fi
-    case "$(ps -o tty= -p $$ 2>/dev/null | tr -d ' ')" in
-        tty[0-9]*) ;;
-        *)
-            echo "请在纯文本终端（Ctrl+Alt+F2）登录后运行本脚本，不要在图形终端或伪终端里执行。" >&2
-            echo "如确需在当前环境继续，请设置 BLACKK_ALLOW_NON_TTY=1。" >&2
-            exit 1
-            ;;
-    esac
 fi
 
 for tool in wget tar; do
