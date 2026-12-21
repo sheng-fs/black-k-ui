@@ -106,7 +106,35 @@ cargo build --release
 
 需要 Rust 1.85+（edition 2024）。
 
-### 从发布包一条命令安装（wget + tar + 自动安装依赖）
+### 推荐：下载发布版 `blackk-ui-install.sh`，在纯文本终端一键部署
+
+从 Release 页面 Assets 下载 `blackk-ui-install.sh`（也可以直接在终端下载）：
+
+```bash
+wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+```
+
+然后按 `Ctrl+Alt+F2` 切换到纯文本终端，用你的账号登录，再执行：
+
+```bash
+sudo bash ~/blackk-ui-install.sh
+```
+
+如果脚本是通过浏览器下载到 `~/Downloads` 的，执行时换成实际路径即可：
+
+```bash
+sudo bash ~/Downloads/blackk-ui-install.sh
+```
+
+脚本会自动下载同版本的 `blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz`、解压并运行其中的 `install.sh`：安装缺失依赖、停止并禁用 LightDM/GDM/SDDM、启用 `blackk-ui.service`，并由 EXIT trap 自动清理临时下载文件。完成后重启：
+
+```bash
+sudo reboot
+```
+
+> **重要**：不要在 XFCE 等图形桌面的终端里直接运行安装脚本。安装过程会停止 LightDM/GDM/SDDM 并关闭当前图形会话，导致安装被中途终止、重启后没有登录界面。脚本检测到图形环境变量或伪终端也会拒绝执行；请按提示切到纯文本终端（tty2 等）再运行。
+
+### 备选：手动从发布包一条命令安装（wget + tar + 自动安装依赖）
 
 ```bash
 wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
@@ -115,7 +143,7 @@ wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/downlo
   && rm -rf blackk-ui.tar.gz blackk-ui-0.5.1-x86_64-unknown-linux-gnu
 ```
 
-也可以使用在线安装脚本（同样一条命令，脚本用 `wget` 下载 tar.gz 后自动执行安装）：
+此方式同样必须在纯文本终端执行。也可以直接通过 raw GitHub 在线执行（内容与 Release 中的 `blackk-ui-install.sh` 相同）：
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash

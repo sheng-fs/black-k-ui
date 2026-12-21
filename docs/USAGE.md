@@ -14,7 +14,32 @@ sudo systemctl stop blackk-ui      # 停止，回到普通 TTY
 journalctl -u blackk-ui -f         # 查看日志
 ```
 
-一条命令从发布包自动下载、安装依赖并部署为默认桌面：
+### 推荐：下载发布版 `blackk-ui-install.sh` 一键部署
+
+1. 下载安装脚本：从 GitHub Release 页面的 Assets 下载 `blackk-ui-install.sh`，或直接执行：
+
+```bash
+wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+```
+
+2. 按 `Ctrl+Alt+F2` 切到纯文本终端，用本机账号登录。
+3. 在文本终端执行：
+
+```bash
+sudo bash ~/blackk-ui-install.sh
+```
+
+浏览器下载到 `~/Downloads` 时，使用实际路径：`sudo bash ~/Downloads/blackk-ui-install.sh`。
+
+> **注意**：不要在图形桌面（XFCE 等）的终端里直接运行安装脚本。安装过程会停止 LightDM/GDM/SDDM 并关闭当前图形会话，脚本会被中断，重启后可能没有登录界面。脚本检测到图形环境或伪终端也会拒绝执行；如确需在当前环境测试，可设置 `BLACKK_ALLOW_NON_TTY=1`。
+
+脚本会自动下载同版本的 `blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz`，解压并执行其中的 `install.sh`，结束后自动清理临时下载文件。完成后重启：
+
+```bash
+sudo reboot
+```
+
+### 备选：手动下载发布包安装
 
 ```bash
 wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
@@ -23,9 +48,9 @@ wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/downlo
   && rm -rf blackk-ui.tar.gz blackk-ui-0.5.1-x86_64-unknown-linux-gnu
 ```
 
-安装结束后会自动删除下载的 `blackk-ui.tar.gz` 和解压目录。
+此方式同样需要在纯文本终端执行，安装结束后会自动删除下载的 `blackk-ui.tar.gz` 和解压目录。
 
-也可以使用在线安装脚本（同样只需一条命令，脚本会用 `wget` 下载 tar.gz 并执行安装）：
+也可以直接在线执行脚本（内容与 Release 中的 `blackk-ui-install.sh` 相同）：
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash

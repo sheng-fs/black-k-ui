@@ -107,7 +107,45 @@ cargo build --release
 
 Requires Rust 1.85+ (edition 2024).
 
-### One-command install from the release tarball (wget + automatic dependencies)
+### Recommended: download the release `blackk-ui-install.sh` and deploy from a text console
+
+Download `blackk-ui-install.sh` from the Assets section of the release page
+(or directly with wget):
+
+```bash
+wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+```
+
+Switch to a text console with `Ctrl+Alt+F2`, log in, then run:
+
+```bash
+sudo bash ~/blackk-ui-install.sh
+```
+
+If the script was downloaded through a browser into `~/Downloads`, use its
+actual path instead:
+
+```bash
+sudo bash ~/Downloads/blackk-ui-install.sh
+```
+
+The script downloads the matching `blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz`,
+extracts it and runs the bundled `install.sh`: it installs missing
+dependencies, stops/removes LightDM/GDM/SDDM, enables `blackk-ui.service`,
+and cleans up temporary downloads via its EXIT trap. Reboot when it finishes:
+
+```bash
+sudo reboot
+```
+
+> **Important:** do not run the installer from a terminal inside a graphical
+> desktop such as XFCE. The installation stops LightDM/GDM/SDDM, which closes
+> the active graphical session and aborts the installation (leaving the next
+> boot with no login screen). The script also detects graphical/pseudo
+> terminals and refuses to run there; switch to a text console (tty2, etc.)
+> first.
+
+### Alternative: one-command tarball install (wget + tar + automatic dependencies)
 
 ```bash
 wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
@@ -116,8 +154,8 @@ wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/downlo
   && rm -rf blackk-ui.tar.gz blackk-ui-0.5.1-x86_64-unknown-linux-gnu
 ```
 
-Or use the hosted installer script, which downloads the tarball with `wget`
-and runs the same installer:
+This alternative must also be run from a text console. You can also run the
+hosted installer script directly (same content as the release asset):
 
 ```bash
 wget -qO- https://raw.githubusercontent.com/sheng-fs/black-k-ui/main/packaging/install-online.sh | sudo bash

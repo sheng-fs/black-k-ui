@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   while keeping peer markers visible.
 - Documented a one-command rollback to the pre-install system state:
   `sudo /usr/local/bin/blackk-ui-uninstall && sudo reboot`.
+- **Standalone one-command installer asset**: published `blackk-ui-install.sh`
+  on the release page (same content as `packaging/install-online.sh`). Download
+  it, switch to a text console with `Ctrl+Alt+F2`, and run
+  `sudo bash ~/blackk-ui-install.sh`; it downloads the release tarball, runs
+  the bundled installer and cleans up temporary downloads. The script refuses
+  to run inside a graphical or pseudo terminal so replacing LightDM/GDM/SDDM
+  cannot terminate its own session.
 
 ## [0.5.0] - 2026-12-20
 
