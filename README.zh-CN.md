@@ -106,27 +106,33 @@ cargo build --release
 
 需要 Rust 1.85+（edition 2024）。
 
-### 推荐：下载发布版 `blackk-ui-install.sh`，在纯文本终端一键部署
+### 推荐：先把脚本和安装包下载到本地，再在纯文本终端部署
 
-从 Release 页面 Assets 下载 `blackk-ui-install.sh`（也可以直接在终端下载）：
+在可以访问 GitHub 的环境（图形桌面终端或浏览器）里，把安装脚本和同版本安装包一起下载到主目录：
 
 ```bash
-wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+VERSION=0.5.1
+BASE=https://github.com/sheng-fs/black-k-ui/releases/download/v$VERSION
+wget -qO ~/blackk-ui-install.sh "$BASE/blackk-ui-install.sh"
+wget -qO ~/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz "$BASE/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
 ```
 
-然后按 `Ctrl+Alt+F2` 切换到纯文本终端，用你的账号登录，再执行：
+也可以从 Release 页面 Assets 用浏览器把这两个文件下载到 `~/` 或 `~/Downloads`。
+
+然后按 `Ctrl+Alt+F2` 切换到纯文本终端，用你的账号登录，解压并部署：
+
+```bash
+tar -xzf ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz -C ~
+sudo sh ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh
+```
+
+安装包已经在本地，这一步不需要在文本终端里访问 GitHub。也可以直接运行脚本，它会自动查找 `~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz`（以及脚本所在目录、`~/Downloads`、当前目录）并跳过下载：
 
 ```bash
 sudo bash ~/blackk-ui-install.sh
 ```
 
-如果脚本是通过浏览器下载到 `~/Downloads` 的，执行时换成实际路径即可：
-
-```bash
-sudo bash ~/Downloads/blackk-ui-install.sh
-```
-
-脚本会自动下载同版本的 `blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz`、解压并运行其中的 `install.sh`：安装缺失依赖、停止并禁用 LightDM/GDM/SDDM、启用 `blackk-ui.service`，并由 EXIT trap 自动清理临时下载文件。完成后重启：
+`install.sh` 会安装缺失依赖、停止并禁用 LightDM/GDM/SDDM、启用 `blackk-ui.service`；若本地找不到安装包，脚本才会联网下载。完成后重启：
 
 ```bash
 sudo reboot
@@ -134,13 +140,15 @@ sudo reboot
 
 > **重要**：不要在 XFCE 等图形桌面的终端里直接运行安装脚本。安装过程会停止 LightDM/GDM/SDDM 并关闭当前图形会话，导致安装被中途终止、重启后没有登录界面。脚本检测到图形环境变量或伪终端也会拒绝执行；请按提示切到纯文本终端（tty2 等）再运行。
 
-### 备选：手动从发布包一条命令安装（wget + tar + 自动安装依赖）
+### 备选：在纯文本终端直接在线安装（wget + tar + 自动安装依赖）
+
+如果文本终端本身可以正常访问 GitHub，也可以一条命令完成下载、解压和安装：
 
 ```bash
-wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
-  && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh \
-  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.1-x86_64-unknown-linux-gnu
+wget -qO ~/blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
+  && tar xzf ~/blackk-ui.tar.gz -C ~ \
+  && sudo ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh \
+  && rm -rf ~/blackk-ui.tar.gz ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu
 ```
 
 此方式同样必须在纯文本终端执行。也可以直接通过 raw GitHub 在线执行（内容与 Release 中的 `blackk-ui-install.sh` 相同）：

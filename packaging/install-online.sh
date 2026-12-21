@@ -5,15 +5,17 @@
 # with Ctrl+Alt+F2, log in and run:
 #   sudo bash ~/blackk-ui-install.sh
 #
-# It downloads the release tarball with wget, extracts it and runs the bundled
-# install.sh, which installs dependencies, replaces the display manager and
-# makes BLACK//K the default graphical desktop.
+# It uses a previously downloaded blackk-ui-<version>-<target>.tar.gz when it
+# is found next to the script, in the invoking user's home / ~/Downloads or in
+# the current directory; otherwise it downloads the release tarball, extracts
+# it and runs the bundled install.sh, which installs dependencies, replaces the
+# display manager and makes BLACK//K the default graphical desktop.
 #
 # It refuses to run inside a graphical or pseudo terminal: install.sh stops
 # LightDM/GDM/SDDM, which would kill the invoking session and abort midway.
 #
 # Usage:
-#   sudo sh blackk-ui-install.sh [TARBALL_URL] [install.sh options...]
+#   sudo sh blackk-ui-install.sh [TARBALL_URL_OR_LOCAL_TARBALL] [install.sh options...]
 set -eu
 
 # A text console has no CJK font: keep tool output ASCII-only.
@@ -119,17 +121,57 @@ download() {
     return 1
 }
 
-# Drop an explicit URL argument before forwarding installer flags.
+TARBALL_NAME="blackk-ui-${VERSION}-${TARGET}.tar.gz"
+LOCAL_TARBALL=""
+
+# The first argument may be a release URL (default) or an already downloaded
+# tarball path; either way it is not forwarded to install.sh.
 if [ $# -gt 0 ]; then
+    if [ -f "$1" ]; then
+        LOCAL_TARBALL="$1"
+    fi
     shift
+fi
+
+if [ -z "$LOCAL_TARBALL" ] && [ -n "${BLACKK_TARBALL:-}" ] && [ -f "${BLACKK_TARBALL}" ]; then
+    LOCAL_TARBALL="$BLACKK_TARBALL"
+fi
+
+# Prefer a tarball downloaded beforehand (script dir, invoking user's home,
+# ~/Downloads, cwd) so the installer also works without GitHub access.
+if [ -z "$LOCAL_TARBALL" ]; then
+    sudo_home=""
+    if [ -n "${SUDO_USER:-}" ]; then
+        sudo_home="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6)"
+    fi
+    script_dir="$(cd "$(dirname "$0")" && pwd)"
+    for cand in \
+        "$script_dir/$TARBALL_NAME" \
+        "${sudo_home:+$sudo_home/$TARBALL_NAME}" \
+        "${sudo_home:+$sudo_home/Downloads/$TARBALL_NAME}" \
+        "$HOME/$TARBALL_NAME" \
+        "$HOME/Downloads/$TARBALL_NAME" \
+        "$PWD/$TARBALL_NAME"; do
+        if [ -n "$cand" ] && [ -f "$cand" ]; then
+            LOCAL_TARBALL="$cand"
+            break
+        fi
+    done
 fi
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT INT TERM
 
-echo "[download] $URL"
-download "$URL" "$tmp/blackk-ui.tar.gz"
-tar -xzf "$tmp/blackk-ui.tar.gz" -C "$tmp"
+if [ -n "$LOCAL_TARBALL" ]; then
+    echo "[local] using $LOCAL_TARBALL"
+    archive="$LOCAL_TARBALL"
+else
+    echo "[download] $URL"
+    download "$URL" "$tmp/blackk-ui.tar.gz"
+    archive="$tmp/blackk-ui.tar.gz"
+fi
+
+tar -xzf "$archive" -C "$tmp"
 dir="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 if [ -z "$dir" ] || [ ! -f "$dir/install.sh" ]; then
     echo "downloaded archive does not contain install.sh" >&2

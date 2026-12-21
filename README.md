@@ -107,32 +107,41 @@ cargo build --release
 
 Requires Rust 1.85+ (edition 2024).
 
-### Recommended: download the release `blackk-ui-install.sh` and deploy from a text console
+### Recommended: download the installer and tarball locally, then deploy from a text console
 
-Download `blackk-ui-install.sh` from the Assets section of the release page
-(or directly with wget):
+From an environment with GitHub access (graphical terminal or browser),
+download both the installer script and the matching tarball into your home
+directory:
 
 ```bash
-wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+VERSION=0.5.1
+BASE=https://github.com/sheng-fs/black-k-ui/releases/download/v$VERSION
+wget -qO ~/blackk-ui-install.sh "$BASE/blackk-ui-install.sh"
+wget -qO ~/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz "$BASE/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
 ```
 
-Switch to a text console with `Ctrl+Alt+F2`, log in, then run:
+You can also download both files from the Assets section of the release page
+with a browser into `~/` or `~/Downloads`.
+
+Switch to a text console with `Ctrl+Alt+F2`, log in, then extract and deploy:
+
+```bash
+tar -xzf ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz -C ~
+sudo sh ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh
+```
+
+With the tarball already local, this step does not need GitHub access from the
+text console. Alternatively run the script directly; it finds
+`~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz` (as well as the script
+dir, `~/Downloads` and the current directory) and skips downloading:
 
 ```bash
 sudo bash ~/blackk-ui-install.sh
 ```
 
-If the script was downloaded through a browser into `~/Downloads`, use its
-actual path instead:
-
-```bash
-sudo bash ~/Downloads/blackk-ui-install.sh
-```
-
-The script downloads the matching `blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz`,
-extracts it and runs the bundled `install.sh`: it installs missing
-dependencies, stops/removes LightDM/GDM/SDDM, enables `blackk-ui.service`,
-and cleans up temporary downloads via its EXIT trap. Reboot when it finishes:
+`install.sh` installs missing dependencies, stops/removes LightDM/GDM/SDDM and
+enables `blackk-ui.service`; the installer script only downloads the tarball
+when no local copy is found. Reboot when it finishes:
 
 ```bash
 sudo reboot
@@ -145,13 +154,16 @@ sudo reboot
 > terminals and refuses to run there; switch to a text console (tty2, etc.)
 > first.
 
-### Alternative: one-command tarball install (wget + tar + automatic dependencies)
+### Alternative: online install straight from a text console (wget + tar + automatic dependencies)
+
+If the text console itself has working GitHub access, one command can download,
+extract and install:
 
 ```bash
-wget -qO blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
-  && tar xzf blackk-ui.tar.gz \
-  && sudo ./blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh \
-  && rm -rf blackk-ui.tar.gz blackk-ui-0.5.1-x86_64-unknown-linux-gnu
+wget -qO ~/blackk-ui.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz \
+  && tar xzf ~/blackk-ui.tar.gz -C ~ \
+  && sudo ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu/install.sh \
+  && rm -rf ~/blackk-ui.tar.gz ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu
 ```
 
 This alternative must also be run from a text console. You can also run the
