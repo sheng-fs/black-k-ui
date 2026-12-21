@@ -114,10 +114,8 @@ download both the installer script and the matching tarball into your home
 directory:
 
 ```bash
-VERSION=0.5.1
-BASE=https://github.com/sheng-fs/black-k-ui/releases/download/v$VERSION
-wget -qO ~/blackk-ui-install.sh "$BASE/blackk-ui-install.sh"
-wget -qO ~/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz "$BASE/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+wget -qO ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 You can also download both files from the Assets section of the release page

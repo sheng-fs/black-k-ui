@@ -19,10 +19,8 @@ journalctl -u blackk-ui -f         # 查看日志
 1. 在可以访问 GitHub 的环境（图形桌面终端或浏览器）里，把安装脚本和同版本安装包一起下载到主目录，或从 Release 页面 Assets 用浏览器下载到 `~/` / `~/Downloads`：
 
 ```bash
-VERSION=0.5.1
-BASE=https://github.com/sheng-fs/black-k-ui/releases/download/v$VERSION
-wget -qO ~/blackk-ui-install.sh "$BASE/blackk-ui-install.sh"
-wget -qO ~/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz "$BASE/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+wget -qO ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 2. 按 `Ctrl+Alt+F2` 切到纯文本终端，用本机账号登录。

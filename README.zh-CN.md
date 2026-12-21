@@ -111,10 +111,8 @@ cargo build --release
 在可以访问 GitHub 的环境（图形桌面终端或浏览器）里，把安装脚本和同版本安装包一起下载到主目录：
 
 ```bash
-VERSION=0.5.1
-BASE=https://github.com/sheng-fs/black-k-ui/releases/download/v$VERSION
-wget -qO ~/blackk-ui-install.sh "$BASE/blackk-ui-install.sh"
-wget -qO ~/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz "$BASE/blackk-ui-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+wget -qO ~/blackk-ui-install.sh https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-install.sh
+wget -qO ~/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz https://github.com/sheng-fs/black-k-ui/releases/download/v0.5.1/blackk-ui-0.5.1-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 也可以从 Release 页面 Assets 用浏览器把这两个文件下载到 `~/` 或 `~/Downloads`。
